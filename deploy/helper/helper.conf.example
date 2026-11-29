@@ -30,3 +30,15 @@ DEFAULT_CHANNEL=6
 DEFAULT_HW_MODE=g
 # At boot only: seconds rascal-ap-setup.sh waits for wlan0 to associate before using the default.
 STA_WAIT_SECONDS=10
+
+# --- 1.1.1 ---
+# How the AP follows a new channel: restart (proven default) or csa (hostapd CHAN_SWITCH, same
+# band only, verified with iw, falls back to restart). Validate csa on your hardware first.
+AP_CHANNEL_SWITCH=restart
+# Channel drift (hostapd config/status ≠ physical channel) must persist this long before the
+# guard syncs hostapd-ap0.conf to the physical channel. Drift never restarts the AP.
+DRIFT_DEBOUNCE_SECONDS=60
+# Recovery restarts of a broken AP: minimum gap, and the gap after RECOVERY_MAX_QUICK failures.
+RECOVERY_MIN_INTERVAL=120
+RECOVERY_BACKOFF=600
+RECOVERY_MAX_QUICK=3

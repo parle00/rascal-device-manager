@@ -131,8 +131,8 @@ function ConnectivityCards({ data }: { data: DashboardSummaryDto }) {
           title="Local access point"
           description={ap.interface}
           actions={
-            <Badge tone={ap.state === 'active' ? 'success' : ap.state === 'restarting' || ap.state === 'degraded' ? 'warning' : 'danger'} dot title={ap.health.issues.join('; ') || undefined}>
-              {ap.state === 'active' ? 'Broadcasting' : ap.state === 'restarting' ? 'Restarting' : ap.state === 'degraded' ? 'Degraded' : 'Down'}
+            <Badge tone={ap.health.state === 'healthy' ? 'success' : ap.health.state === 'unhealthy' ? 'danger' : 'warning'} dot title={[...ap.health.issues, ...ap.health.warnings].join('; ') || undefined}>
+              {ap.health.state === 'healthy' ? 'Broadcasting' : ap.health.state === 'degraded' ? 'Degraded' : ap.health.state === 'recovering' ? 'Recovering' : 'Down'}
             </Badge>
           }
         />

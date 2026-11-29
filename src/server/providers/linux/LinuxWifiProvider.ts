@@ -2,12 +2,15 @@ import net from 'node:net';
 import type { InternetStatusDto, WifiSecurity } from '@shared/types';
 import type { AppConfig } from '../../config/env';
 import { sleep } from '../../utils/async';
+import { systemClock, type Clock } from '../../utils/clock';
 import type { ICommandRunner } from '../../utils/commandRunner';
 import { Errors } from '../../utils/errors';
 import type { Logger } from '../../utils/logger';
 import { nowIso } from '../../utils/time';
 import type {
   CommitOptions,
+  ConnectPhase,
+  ConnectTimings,
   ConfiguredNetwork,
   IWifiProvider,
   ProviderConnectOutcome,
@@ -40,9 +43,18 @@ export interface LinuxWifiOptions {
   pollMs?: number;
   /** Time to wait for scan results after triggering a scan. */
   scanWaitMs?: number;
-  /** Max time to wait for a DHCP lease after association. */
-  dhcpTimeoutMs?: number;
+  /** Monotonic clock (tests may inject one). */
+  clock?: Clock;
 }
+
+/**
+ * wpa_supplicant states: SCANNING → AUTHENTICATING → ASSOCIATING → ASSOCIATED → 4WAY_HANDSHAKE →
+ * GROUP_HANDSHAKE → COMPLETED. For WPA/WPA2-PSK, AUTHENTICATING is only the short 802.11
+ * open-system step (part of association); the WPA authentication is the 4-way handshake.
+ * For WPA3-SAE the SAE exchange happens in AUTHENTICATING, i.e. before association.
+ */
+const PSK_ASSOCIATED_STATES = ['ASSOCIATED', '4WAY_HANDSHAKE', 'GROUP_HANDSHAKE', 'COMPLETED'];
+const SAE_ASSOCIATED_STATES = ['AUTHENTICATING', ...PSK_ASSOCIATED_STATES];
 
 /**
  * wlan0 management through wpa_supplicant (netplan-wpa-wlan0.service) and systemd-networkd.
@@ -60,7 +72,7 @@ export class LinuxWifiProvider implements IWifiProvider {
   private readonly addressSeen = new Map<string, number>();
   private readonly pollMs: number;
   private readonly scanWaitMs: number;
-  private readonly dhcpTimeoutMs: number;
+  private readonly clock: Clock;
 
   constructor(
     private readonly runner: ICommandRunner,
@@ -71,7 +83,7 @@ export class LinuxWifiProvider implements IWifiProvider {
     this.interfaceName = config.network.wifiInterface;
     this.pollMs = options.pollMs ?? 500;
     this.scanWaitMs = options.scanWaitMs ?? 4000;
-    this.dhcpTimeoutMs = options.dhcpTimeoutMs ?? 20_000;
+    this.clock = options.clock ?? systemClock;
   }
 
   private assertWritable(): void {
@@ -114,9 +126,9 @@ export class LinuxWifiProvider implements IWifiProvider {
   }
 
   private async waitForState(predicate: (state: string) => boolean, timeoutMs: number): Promise<string> {
-    const deadline = Date.now() + timeoutMs;
+    const deadline = this.clock.monoNow() + timeoutMs;
     let state = '';
-    while (Date.now() < deadline) {
+    while (this.clock.monoNow() < deadline) {
       state = (await this.status().catch(() => ({}) as Record<string, string>)).wpa_state ?? '';
       if (predicate(state)) return state;
       await sleep(this.pollMs);
@@ -147,10 +159,10 @@ export class LinuxWifiProvider implements IWifiProvider {
       this.connectedSince = null;
     }
 
-    let addressAcquiredAt: string | null = null;
+    let addressAcquiredMono: number | null = null;
     if (ip.ipv4) {
-      if (!this.addressSeen.has(ip.ipv4)) this.addressSeen.set(ip.ipv4, Date.now());
-      addressAcquiredAt = new Date(this.addressSeen.get(ip.ipv4)!).toISOString();
+      if (!this.addressSeen.has(ip.ipv4)) this.addressSeen.set(ip.ipv4, this.clock.monoNow());
+      addressAcquiredMono = this.addressSeen.get(ip.ipv4)!;
     } else {
       this.addressSeen.clear();
     }
@@ -172,7 +184,8 @@ export class LinuxWifiProvider implements IWifiProvider {
       dnsServers: parseResolvectlDns(dns.stdout),
       linkSpeedMbps: iw.txBitrateMbps,
       connectedSince: this.connectedSince,
-      addressAcquiredAt,
+      addressAcquiredAt: addressAcquiredMono === null ? null : this.clock.monoToIso(addressAcquiredMono),
+      addressAcquiredMono,
     };
   }
 
@@ -262,61 +275,106 @@ export class LinuxWifiProvider implements IWifiProvider {
     }
 
     onProgress('connecting', `Associating with ${params.ssid}`);
-    const attemptStartedAt = Date.now();
+    const { budgets } = params;
+    const t0 = this.clock.monoNow();
+    const timings: ConnectTimings = { associationMs: null, authenticationMs: null, dhcpMs: null, handshakeAttempts: 0, scanCycles: 0, states: [] };
+    const log = this.logger;
+    const elapsed = () => Math.round(this.clock.monoNow() - t0);
+    const timeout = (phase: ConnectPhase, budgetMs: number): ProviderConnectOutcome => {
+      const what = phase === 'association' ? 'Association' : phase === 'authentication' ? 'Authentication' : 'DHCP';
+      log.warn(`connect: ${what.toLowerCase()} budget exceeded`, { ssid: params.ssid, budgetMs, ...timings });
+      if (phase === 'dhcp') {
+        return { ok: false, reason: 'connection_failed', phase, timings, message: `Connected to the access point but no IP address was assigned within the ${Math.round(budgetMs / 1000)} s DHCP budget.` };
+      }
+      return { ok: false, reason: 'timeout', phase, timings, message: `${what} did not complete within its ${Math.round(budgetMs / 1000)} s budget.` };
+    };
     await this.runner.helper('wifi-select-network', [String(id)]);
+    const keyMgmt = cred.kind === 'stored' ? 'stored' : this.keyMgmt(params.security, cred.kind);
+    const sae = keyMgmt === 'SAE';
+    const associatedStates = sae ? SAE_ASSOCIATED_STATES : PSK_ASSOCIATED_STATES;
+    const authStates = sae ? ['AUTHENTICATING', '4WAY_HANDSHAKE', 'GROUP_HANDSHAKE'] : ['4WAY_HANDSHAKE', 'GROUP_HANDSHAKE'];
+    log.info('connect: network selected', { ssid: params.ssid, id, keyMgmt, security: params.security, hidden: params.hidden });
 
-    const deadline = Date.now() + this.config.network.connectTimeoutMs;
-    let sawHandshake = false;
-    let handshakeFailures = 0;
     let lastState = '';
-    let completedAt = 0;
+    let assocDoneAt: number | null = null; // first associated/authenticating state
+    let completedAt: number | null = null;
+    let dhcpRequested = false;
+    let handshakeFailures = 0;
 
-    while (Date.now() < deadline) {
+    for (;;) {
       await sleep(this.pollMs, signal);
+      const now = this.clock.monoNow();
       const status = await this.status().catch(() => ({}) as Record<string, string>);
       const state = status.wpa_state ?? '';
 
-      if (state === '4WAY_HANDSHAKE' || state === 'GROUP_HANDSHAKE' || state === 'AUTHENTICATING') {
-        if (!sawHandshake) onProgress('authenticating', 'Performing WPA handshake');
-        sawHandshake = true;
+      if (state !== lastState) {
+        timings.states.push(`${state}@${elapsed()}ms`);
+        log.info('connect: wpa_state', { ssid: params.ssid, state, elapsedMs: elapsed(), freq: status.freq ?? null });
+        if (state === 'SCANNING') timings.scanCycles++;
+        // One attempt = entering the first authentication state (4-way handshake, or SAE).
+        if (state === (sae ? 'AUTHENTICATING' : '4WAY_HANDSHAKE')) {
+          timings.handshakeAttempts++;
+          if (timings.handshakeAttempts > 1) log.warn('connect: authentication repeated', { ssid: params.ssid, attempts: timings.handshakeAttempts, keyMgmt });
+          onProgress('authenticating', sae ? 'Performing WPA3 (SAE) authentication' : 'Performing WPA handshake');
+        }
+        if (authStates.includes(lastState) && (state === 'DISCONNECTED' || state === 'SCANNING')) handshakeFailures++;
       }
-      if (lastState.endsWith('HANDSHAKE') && (state === 'DISCONNECTED' || state === 'SCANNING')) handshakeFailures++;
+      if (assocDoneAt === null && associatedStates.includes(state)) {
+        assocDoneAt = now;
+        timings.associationMs = Math.round(now - t0);
+      }
       lastState = state;
 
-      const listed = (await this.listNetworks()).find((n) => n.id === id);
-      if (listed?.flags.includes('TEMP-DISABLED') && sawHandshake) {
-        return { ok: false, reason: 'incorrect_password', message: 'Authentication failed. The password is incorrect.' };
-      }
-      if (handshakeFailures >= 2) {
-        return { ok: false, reason: 'incorrect_password', message: 'Authentication failed repeatedly. The password is likely incorrect.' };
+      // Wrong key: only worth an extra helper call once a handshake has been attempted.
+      if (timings.handshakeAttempts > 0 && state !== 'COMPLETED') {
+        const listed = (await this.listNetworks()).find((n) => n.id === id);
+        if (listed?.flags.includes('TEMP-DISABLED') || handshakeFailures >= 2) {
+          log.warn('connect: authentication rejected', { ssid: params.ssid, ...timings });
+          return { ok: false, reason: 'incorrect_password', phase: 'authentication', timings, message: 'Authentication failed. The password is incorrect.' };
+        }
       }
 
       if (state === 'COMPLETED') {
         if (status.ssid !== params.ssid) {
-          return { ok: false, reason: 'connection_failed', message: `Associated with "${status.ssid ?? '?'}" instead of "${params.ssid}".` };
+          return { ok: false, reason: 'connection_failed', timings, message: `Associated with "${status.ssid ?? '?'}" instead of "${params.ssid}".` };
         }
-        if (!completedAt) {
-          completedAt = Date.now();
+        if (completedAt === null) {
+          completedAt = now;
+          timings.authenticationMs = Math.round(now - (assocDoneAt ?? t0));
+          log.info('connect: authenticated', { ssid: params.ssid, associationMs: timings.associationMs, authenticationMs: timings.authenticationMs });
           onProgress('obtaining_ip', 'Requesting an IP address via DHCP');
+        }
+        if (!dhcpRequested) {
+          dhcpRequested = true;
           await this.runner.helper('wifi-dhcp-renew', [], { check: false });
         }
         const link = await this.getLink();
         // Only an address that appeared after this attempt started counts as a new lease.
-        if (link.ipAddress && link.addressAcquiredAt && Date.parse(link.addressAcquiredAt) >= attemptStartedAt) {
-          return { ok: true, link, session: { ssid: params.ssid, networkRef: String(id) } };
+        if (link.ipAddress && link.addressAcquiredMono !== null && link.addressAcquiredMono >= t0) {
+          timings.dhcpMs = Math.round(this.clock.monoNow() - completedAt);
+          log.info('connect: lease obtained', { ssid: params.ssid, ip: link.ipAddress, ...timings, totalMs: elapsed() });
+          return { ok: true, link, session: { ssid: params.ssid, networkRef: String(id) }, timings };
         }
-        if (Date.now() - completedAt > this.dhcpTimeoutMs) {
-          return { ok: false, reason: 'connection_failed', message: 'Connected to the access point but no IP address was assigned (DHCP timeout).' };
+        if (this.clock.monoNow() - completedAt > budgets.dhcpMs) return timeout('dhcp', budgets.dhcpMs);
+        continue;
+      }
+
+      if (completedAt !== null) {
+        // Lost the association while waiting for DHCP: back to authentication.
+        completedAt = null;
+        dhcpRequested = false;
+      }
+      if (assocDoneAt === null) {
+        if (now - t0 > budgets.associationMs) {
+          const scan = await this.runner.helper('wifi-scan-results').catch(() => null);
+          const visible = scan ? parseWpaScanResults(scan.stdout).some((r) => r.ssid === params.ssid) : true;
+          if (!visible) return { ok: false, reason: 'network_unavailable', phase: 'association', timings, message: `The network "${params.ssid}" could not be found.` };
+          return timeout('association', budgets.associationMs);
         }
+      } else if (now - assocDoneAt > budgets.authenticationMs) {
+        return timeout('authentication', budgets.authenticationMs);
       }
     }
-
-    if (!sawHandshake) {
-      const scan = await this.runner.helper('wifi-scan-results').catch(() => null);
-      const visible = scan ? parseWpaScanResults(scan.stdout).some((r) => r.ssid === params.ssid) : false;
-      if (!visible) return { ok: false, reason: 'network_unavailable', message: `The network "${params.ssid}" could not be found.` };
-    }
-    return { ok: false, reason: 'timeout', message: 'The connection attempt timed out.' };
   }
 
   async commit(session: WifiConnectSession, options: CommitOptions, snapshot: WifiSnapshot): Promise<{ providerRef: string | null }> {
@@ -375,10 +433,10 @@ export class LinuxWifiProvider implements IWifiProvider {
     const after = (await this.listNetworks()).filter((n) => n.ssid === failedSsid).length;
     if (after > before) return { ok: false, detail: `A temporary entry for "${failedSsid}" is still configured` };
 
-    const deadline = Date.now() + timeoutMs;
+    const deadline = this.clock.monoNow() + timeoutMs;
     let link = await this.getLink();
     let renewed = false;
-    while (Date.now() < deadline) {
+    while (this.clock.monoNow() < deadline) {
       if (snapshot.wasConnected) {
         if (link.state === 'connected' && link.ssid === snapshot.ssid) return { ok: true, detail: `Reconnected to ${snapshot.ssid} (${link.ipAddress})` };
         if (!renewed && link.state === 'connecting' && link.ssid === snapshot.ssid) {
@@ -439,13 +497,13 @@ export class LinuxWifiProvider implements IWifiProvider {
 
 function tcpProbe(host: string, port: number, localAddress: string, timeoutMs: number): Promise<number | null> {
   return new Promise((resolve) => {
-    const started = Date.now();
+    const started = systemClock.monoNow();
     const socket = net.connect({ host, port, localAddress, timeout: timeoutMs });
     const done = (value: number | null) => {
       socket.destroy();
       resolve(value);
     };
-    socket.once('connect', () => done(Date.now() - started));
+    socket.once('connect', () => done(Math.round(systemClock.monoNow() - started)));
     socket.once('timeout', () => done(null));
     socket.once('error', () => done(null));
   });

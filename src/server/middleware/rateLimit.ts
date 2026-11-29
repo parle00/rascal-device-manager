@@ -1,10 +1,14 @@
 import type { RequestHandler } from 'express';
+import type { Clock } from '../utils/clock';
 
-/** Fixed-window per-IP limiter protecting the (low-power) device from request floods. */
-export function apiRateLimit(perMinute: number): RequestHandler {
+/**
+ * Fixed-window per-IP limiter protecting the (low-power) device from request floods.
+ * Uses the monotonic clock: a backwards NTP jump must not freeze a window forever.
+ */
+export function apiRateLimit(perMinute: number, clock: Clock): RequestHandler {
   const hits = new Map<string, { count: number; windowStart: number }>();
   return (req, res, next) => {
-    const now = Date.now();
+    const now = clock.monoNow();
     const key = req.clientIp ?? 'unknown';
     const entry = hits.get(key);
     if (!entry || now - entry.windowStart >= 60_000) {

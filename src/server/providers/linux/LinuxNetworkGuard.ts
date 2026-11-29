@@ -2,7 +2,7 @@ import type { AppConfig } from '../../config/env';
 import type { ICommandRunner } from '../../utils/commandRunner';
 import { Errors } from '../../utils/errors';
 import type { Logger } from '../../utils/logger';
-import type { GuardTransaction, INetworkGuard } from '../interfaces';
+import type { GuardTransaction, INetworkGuard, PendingGuardTransaction } from '../interfaces';
 import { parseGuardTxn } from './parsers';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -26,11 +26,11 @@ export class LinuxNetworkGuard implements INetworkGuard {
   async begin(txn: GuardTransaction): Promise<void> {
     if (!this.config.linux.allowSystemChanges) throw Errors.systemChangesDisabled();
     if (!UUID.test(txn.id)) throw Errors.internal('Invalid transaction id');
-    const deadline = Math.ceil(Date.parse(txn.deadlineAt) / 1000);
+    // Relative timeout: the helper stores boot id + monotonic deadline (immune to NTP jumps).
     await this.runner.helper('txn-begin', [
       txn.kind,
       txn.id,
-      String(deadline),
+      String(Math.ceil(txn.timeoutSeconds)),
       txn.wifiBackupId ?? '-',
       txn.apBackupId ?? '-',
       txn.previousChannel !== null ? String(txn.previousChannel) : '-',
@@ -42,14 +42,15 @@ export class LinuxNetworkGuard implements INetworkGuard {
     await this.runner.helper('txn-end', [id], { check: false });
   }
 
-  async pending(): Promise<GuardTransaction | null> {
+  async pending(): Promise<PendingGuardTransaction | null> {
     const res = await this.runner.helper('txn-status', [], { check: false });
     const rec = parseGuardTxn(res.stdout);
     if (!rec || (rec.kind !== 'wifi.connect' && rec.kind !== 'ap.config')) return null;
     return {
       id: rec.id,
       kind: rec.kind,
-      deadlineAt: new Date(rec.deadlineEpoch * 1000).toISOString(),
+      remainingSeconds: rec.remainingSeconds,
+      fromPreviousBoot: rec.fromPreviousBoot,
       wifiBackupId: rec.wifiBackupId,
       apBackupId: rec.apBackupId,
       previousChannel: rec.previousChannel,

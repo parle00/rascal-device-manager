@@ -6,9 +6,18 @@
 # Runs as root from rascal-network-guard.timer (every 30 s), completely independent of
 # the Node.js panel. It keeps working when the panel has crashed, hangs or is stopped.
 #
-#   check     (timer) roll back an expired transaction; otherwise keep the AP healthy
+#   check     (timer) roll back an expired / previous-boot transaction; otherwise supervise
+#             local access (debounced channel-drift sync, rate-limited recovery)
 #   rollback  roll back the open transaction now (also used by `rascal-helper txn-rollback`)
-#   status    print AP health and transaction state
+#   status    print AP health, guard state and transaction state
+#
+# Health states written to /run/rascal-helper/guard.state:
+#   healthy     broadcast + AP address + DHCP up, channel information consistent
+#   degraded    local access works; channel drift (hostapd/config ≠ physical channel) pending sync
+#   recovering  a recovery restart is running
+#   unhealthy   local access broken (next recovery may be delayed by the backoff)
+#
+# All timing uses seconds since boot (/proc/uptime) + boot id: NTP jumps are irrelevant.
 # =============================================================================
 set -euo pipefail
 umask 077
@@ -23,38 +32,97 @@ rascal_ensure_dirs
 
 mode="${1:-check}"
 
-# One guard at a time (timer tick vs. helper-triggered rollback).
-exec 9>"$RUN_DIR/guard.lock"
-if [[ "$mode" == "check" ]]; then
-  flock -n 9 || exit 0
-else
-  flock -w 180 9 || rascal_die "could not acquire guard lock"
-fi
+status_report() {
+  if rascal_ap_health; then
+    if (( H_DRIFT )); then echo "ap=degraded channel=${H_CHANNEL:-?} hostapd=${H_HOSTAPD_CHANNEL:-?} config=${H_CONF_CHANNEL:-?}"
+    else echo "ap=healthy channel=${H_CHANNEL:-?}"; fi
+  else
+    echo "ap=unhealthy issues=\"${H_ISSUES% }\" channel=${H_CHANNEL:-?}"
+  fi
+  [[ -f "$GUARD_STATE_FILE" ]] && echo "guard=$(rascal_get_kv "$GUARD_STATE_FILE" STATE) detail=\"$(rascal_get_kv "$GUARD_STATE_FILE" DETAIL)\""
+  if rascal_txn_read; then
+    echo "transaction=$TXN_KIND id=$TXN_ID remaining=${TXN_REMAINING}s previous_boot=$TXN_FROM_PREVIOUS_BOOT attempts=$TXN_ATTEMPTS"
+  else
+    echo "transaction=none"
+  fi
+  if rascal_override_read; then echo "override=channel $OV_CHANNEL ($OV_HW_MODE)"; else echo "override=none"; fi
+}
+
+supervise() {
+  local now; now="$(rascal_uptime)"
+  # Expired overrides must never influence a later AP start.
+  if [[ -f "$OVERRIDE_FILE" ]] && ! rascal_override_read; then rascal_override_clear; fi
+
+  if rascal_ap_health; then
+    rascal_write_kv_file "$RECOVERY_FILE" 0644 "LAST_RESTART=$(rascal_get_kv "$RECOVERY_FILE" LAST_RESTART)" "FAILED=0"
+    if (( ! H_DRIFT )); then
+      rm -f "$DRIFT_FILE"
+      rascal_guard_state healthy ""
+      return 0
+    fi
+    # Drift: debounce — transient mismatches during (re)association, roaming or AP start are normal.
+    local since; since="$(rascal_get_kv "$DRIFT_FILE" SINCE)"
+    if [[ ! "$since" =~ ^[0-9]+$ || "$(rascal_get_kv "$DRIFT_FILE" CHANNEL)" != "$H_CHANNEL" ]]; then
+      rascal_write_kv_file "$DRIFT_FILE" 0644 "SINCE=$now" "CHANNEL=$H_CHANNEL"
+      since="$now"
+    fi
+    if (( now - since >= DRIFT_DEBOUNCE_SECONDS )); then
+      rascal_sync_channel_config || true
+      rm -f "$DRIFT_FILE"
+      rascal_ap_health || true
+    fi
+    if (( H_DRIFT )) && [[ "${H_CONF_CHANNEL:-}" != "$H_CHANNEL" ]]; then
+      rascal_guard_state degraded "channel drift: radio ${H_CHANNEL}, hostapd ${H_HOSTAPD_CHANNEL:-?}, config ${H_CONF_CHANNEL:-?}"
+    else
+      # Config is in sync; hostapd's own status shows the old channel until its next start.
+      rascal_guard_state healthy "${H_HOSTAPD_CHANNEL:+hostapd reports stale channel $H_HOSTAPD_CHANNEL until next start}"
+    fi
+    return 0
+  fi
+
+  # Local access is broken: recover, but never in a tight loop.
+  local last failed gap
+  last="$(rascal_get_kv "$RECOVERY_FILE" LAST_RESTART)"; failed="$(rascal_get_kv "$RECOVERY_FILE" FAILED)"
+  [[ "$last" =~ ^[0-9]+$ ]] || last=""
+  [[ "$failed" =~ ^[0-9]+$ ]] || failed=0
+  gap="$RECOVERY_MIN_INTERVAL"; (( failed >= RECOVERY_MAX_QUICK )) && gap="$RECOVERY_BACKOFF"
+  if [[ -n "$last" ]] && (( now - last < gap )); then
+    rascal_guard_state unhealthy "${H_ISSUES% } (next recovery in $(( gap - (now - last) ))s)"
+    return 1
+  fi
+  rascal_guard_state recovering "${H_ISSUES% }"
+  rascal_write_kv_file "$RECOVERY_FILE" 0644 "LAST_RESTART=$now" "FAILED=$failed"
+  if rascal_ap_recover; then
+    rascal_write_kv_file "$RECOVERY_FILE" 0644 "LAST_RESTART=$now" "FAILED=0"
+    rascal_guard_state healthy "local access restored"
+    rascal_log "local access restored"
+    return 0
+  fi
+  rascal_write_kv_file "$RECOVERY_FILE" 0644 "LAST_RESTART=$now" "FAILED=$(( failed + 1 ))"
+  rascal_guard_state unhealthy "${H_ISSUES% }"
+  rascal_log "local access still unhealthy after recovery: ${H_ISSUES% }"
+  return 1
+}
 
 case "$mode" in
   check)
-    # Expired overrides must never influence a later AP restart.
-    if [[ -f "$OVERRIDE_FILE" ]] && ! rascal_override_read; then rascal_override_clear; fi
-
+    # Same lock as the helper: never act while the panel is changing the network.
+    rascal_lock 0 || exit 0
     if rascal_txn_read; then
-      if (( $(date +%s) >= TXN_DEADLINE )); then
-        rascal_rollback "deadline passed (panel did not finish the transaction)" || exit 1
+      if rascal_txn_expired; then
+        if (( TXN_FROM_PREVIOUS_BOOT )); then reason="transaction from an earlier boot (interrupted by reboot / power loss)"
+        else reason="deadline passed (panel did not finish the transaction)"; fi
+        rascal_rollback "$reason" || exit 1
       fi
       # An open, unexpired transaction belongs to the panel: AP restarts are expected.
       exit 0
     fi
-
-    if ! rascal_ap_health; then
-      rascal_ap_recover || { rascal_log "local access still unhealthy: ${H_ISSUES% }"; exit 1; }
-      rascal_log "local access restored"
-    fi
+    supervise
     ;;
   rollback)
+    rascal_lock 180 || rascal_die "could not acquire the network lock"
     rascal_rollback "requested" ;;
   status)
-    if rascal_ap_health; then echo "ap=healthy channel=${H_CHANNEL:-?}"; else echo "ap=unhealthy issues=\"${H_ISSUES% }\" channel=${H_CHANNEL:-?}"; fi
-    if rascal_txn_read; then echo "transaction=$TXN_KIND id=$TXN_ID deadline=$TXN_DEADLINE attempts=$TXN_ATTEMPTS"; else echo "transaction=none"; fi
-    if rascal_override_read; then echo "override=channel $OV_CHANNEL ($OV_HW_MODE)"; else echo "override=none"; fi
-    ;;
+    status_report ;;
   *) rascal_die "usage: $0 check|rollback|status" ;;
 esac

@@ -96,7 +96,7 @@ describe('access point management (mock mode)', () => {
     expect(op.status).toBe('awaiting_confirmation');
     // Simulate a restart after the deadline passed.
     ctx.container.services.accessPoint.stop();
-    ctx.container.db.prepare("UPDATE operations SET deadline_at = '2000-01-01T00:00:00.000Z' WHERE id = ?").run(op.id);
+    ctx.container.clock.advanceMono(200_000); // past the 120 s confirmation window (monotonic)
     await ctx.container.services.accessPoint.initialize();
     expect((await li.agent.get('/api/access-point/config')).body.data.ssid).toBe('Rascal-Device');
     expect((await li.agent.get(`/api/operations/${op.id}`)).body.data.status).toBe('rolled_back');

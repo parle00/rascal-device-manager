@@ -10,9 +10,9 @@ Bu belge Rascal Device Manager'ın güvenlik modelini ve HTTP / HTTPS üzerinden
 | Zamanlama saldırısı | Bilinmeyen kullanıcı için de sahte hash doğrulanır; hata mesajı her durumda aynıdır |
 | Oturum | 32 baytlık rastgele token yalnızca cookie'de; veritabanında **SHA-256 özeti** tutulur (DB sızsa bile oturum çalınamaz) |
 | Cookie | `HttpOnly`, `SameSite=Strict`, `Path=/`; HTTPS'te ek olarak `Secure` ve `__Host-` öneki |
-| Süre sınırları | Mutlak süre `SESSION_TTL_HOURS` (12 sa), boşta kalma `SESSION_IDLE_MINUTES` (30 dk). Süresi dolan oturumlar silinir |
+| Süre sınırları | Mutlak süre `SESSION_TTL_HOURS` (12 sa), boşta kalma `SESSION_IDLE_MINUTES` (30 dk) — **monotonic saatle** ölçülür, NTP sıçramalarından etkilenmez. Oturumlar boot'a bağlıdır; reboot sonrası tekrar giriş gerekir. Cookie'de `Expires` yoktur (cihazın RTC'siz saati tarayıcıya göre geçmişte kalabilir) |
 | Oturum sayısı | Kullanıcı başına en fazla 10 oturum; parola değişikliğinde diğer tüm oturumlar kapatılır |
-| Brute-force | IP **ve** kullanıcı adı başına ayrı sayaç: 15 dk'da 5 hata → 15 dk kilit (IP için 10). `429` + `Retry-After` |
+| Brute-force | IP **ve** kullanıcı adı başına ayrı sayaç: 15 dk'da 5 hata → 15 dk kilit (IP için 10). `429` + `Retry-After`. Monotonic: saat geri alınsa da kilit haftalarca uzamaz |
 | Genel istek limiti | IP başına dakikada 600 API isteği (cihazı aşırı yükten korur) |
 | İlk yönetici | Production'da sabit şifre **yoktur**: rastgele 16 karakterli şifre üretilir, `DATA_DIR/initial-admin-password.txt` (0600) dosyasına yazılır ve ilk girişte değiştirilmesi zorunludur (`PASSWORD_CHANGE_REQUIRED`) |
 | Parola politikası | En az 10 karakter, harf + rakam/sembol, kullanıcı adını içeremez, eskisiyle aynı olamaz |

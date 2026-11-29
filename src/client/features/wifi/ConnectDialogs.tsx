@@ -1,54 +1,88 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
-import { useQueryClient } from '@tanstack/react-query';
 import { EyeOff, Lock, LockOpen } from 'lucide-react';
-import type { WifiConnectRequest, WifiConnectResultDto, WifiNetworkDto, WifiSecurity } from '@shared/types';
+import type { OperationDto, WifiConnectRequest, WifiConnectResultDto, WifiNetworkDto, WifiSecurity } from '@shared/types';
 import { isValidSsid, isValidWpaPassphrase } from '@shared/network';
-import { isTerminal, useConnect, useOperation } from '@/hooks/queries';
+import { useConnect } from '@/hooks/queries';
+import { isTerminalStatus, operationToFollowFromError } from '@/lib/operationTracking';
+import { useInlineOperationView, useOperationTracker } from '@/features/operations/OperationTracker';
+import { DeviceUnreachableNotice } from '@/features/operations/OperationStatusPanel';
 import { ApiError, errorMessage } from '@/lib/api';
 import { IMPACT_INFO, SECURITY_LABEL } from '@/lib/labels';
 import { Alert, Badge, Button, Dialog, Input, PasswordInput, Select, SignalIcon, Switch, useToast } from '@/components/ui';
 import { ConnectionProgress } from './ConnectionProgress';
 
-/** Shared connect state machine for both dialogs: submit → poll operation → show result. */
+/**
+ * Shared connect flow for both dialogs. The operation itself is followed by the app-wide
+ * OperationTracker, so closing the dialog, reloading the page or losing the device's Wi-Fi
+ * never loses track of it; the backend stays the source of truth.
+ */
 function useConnectFlow(onFinished: (ok: boolean) => void) {
-  const qc = useQueryClient();
+  const tracker = useOperationTracker();
   const connect = useConnect();
   const toast = useToast();
   const [opId, setOpId] = useState<string | null>(null);
-  const { data: op } = useOperation<WifiConnectResultDto>(opId);
+  const op = opId && tracker.trackedId === opId ? (tracker.op as OperationDto<WifiConnectResultDto> | undefined) : undefined;
   const notified = useRef<string | null>(null);
+  useInlineOperationView(!!opId);
 
   useEffect(() => {
-    if (!op || !isTerminal(op) || notified.current === op.id) return;
+    if (!op || !isTerminalStatus(op) || notified.current === op.id) return;
     notified.current = op.id;
-    void qc.invalidateQueries({ queryKey: ['wifi'] });
-    void qc.invalidateQueries({ queryKey: ['dashboard'] });
-    void qc.invalidateQueries({ queryKey: ['ap'] });
     const ok = op.status === 'succeeded';
     if (ok) toast.success(op.stage === 'connected' ? 'Connected' : 'Connected without Internet', op.message ?? undefined);
     onFinished(ok);
-  }, [op, qc, toast, onFinished]);
+  }, [op, toast, onFinished]);
+
+  const follow = (id: string, label: string) => {
+    notified.current = null;
+    tracker.track(id, 'wifi.connect', label);
+    setOpId(id);
+  };
 
   const start = async (req: WifiConnectRequest): Promise<Record<string, string> | null> => {
+    if (tracker.busy) {
+      if (tracker.trackedId) setOpId(tracker.trackedId);
+      toast.info('A network operation is already running', 'Its progress is shown instead.');
+      return {};
+    }
     try {
       const res = await connect.mutateAsync(req);
-      notified.current = null;
-      setOpId(res.operationId);
+      follow(res.operationId, req.ssid);
       return null;
     } catch (err) {
+      // 409: an operation is already running (e.g. a rollback) → follow it instead of failing.
+      const existing = operationToFollowFromError(err);
+      if (existing) {
+        follow(existing, '');
+        toast.info('Another network operation is in progress', 'Following it now; you can try again when it has finished.');
+        return {};
+      }
       if (err instanceof ApiError && err.code === 'VALIDATION_ERROR') return err.fieldErrors();
       toast.error('Could not start connection', errorMessage(err));
       return {};
     }
   };
 
-  const running = !!opId && (!op || !isTerminal(op));
-  const finished = !!op && isTerminal(op);
+  const finished = !!op && isTerminalStatus(op);
+  const running = !!opId && !finished;
   const reset = () => {
     setOpId(null);
     notified.current = null;
   };
-  return { start, op, running, finished, starting: connect.isPending, reset };
+  return { start, op, running, finished, starting: connect.isPending, reset, view: tracker.view, lostForMs: tracker.lostForMs, blocked: tracker.busy && !opId };
+}
+
+function Unreachable({ view, lostForMs }: { view: string; lostForMs: number }) {
+  if (view !== 'reconnecting' && view !== 'stalled') return null;
+  return <DeviceUnreachableNotice stalled={view === 'stalled'} lostForMs={lostForMs} />;
+}
+
+function BlockedNotice() {
+  return (
+    <Alert tone="info" title="Another network operation is in progress">
+      Connecting is disabled until it finishes (including any rollback). Its progress is shown in the panel at the bottom of the screen.
+    </Alert>
+  );
 }
 
 function ImpactNotice({ network }: { network: WifiNetworkDto }) {
@@ -119,7 +153,7 @@ export function ConnectDialog({ network, onClose }: { network: WifiNetworkDto | 
     <Dialog
       open
       onClose={onClose}
-      locked={flow.running}
+      locked={flow.starting}
       title={
         <span className="flex items-center gap-2">
           <SignalIcon level={network.signalLevel} />
@@ -138,18 +172,21 @@ export function ConnectDialog({ network, onClose }: { network: WifiNetworkDto | 
         showForm ? (
           <>
             <Button variant="ghost" onClick={onClose}>Cancel</Button>
-            <Button variant="primary" type="submit" form="connect-form" loading={flow.starting}>Connect</Button>
+            <Button variant="primary" type="submit" form="connect-form" loading={flow.starting} disabled={flow.blocked}>Connect</Button>
           </>
         ) : flow.finished ? (
           <>
             <Button variant="ghost" onClick={onClose}>Close</Button>
             {flow.op?.status !== 'succeeded' && <Button variant="primary" onClick={retry}>Try again</Button>}
           </>
-        ) : undefined
+        ) : (
+          <Button variant="ghost" onClick={onClose}>Continue in background</Button>
+        )
       }
     >
       {showForm ? (
         <form id="connect-form" onSubmit={submit} className="space-y-4" noValidate>
+          {flow.blocked && <BlockedNotice />}
           <ImpactNotice network={network} />
           {network.saved && network.secured && (
             <Switch checked={useSaved} onChange={setUseSaved} label="Use saved password" description="Credentials are stored on the device and never shown." />
@@ -167,10 +204,15 @@ export function ConnectDialog({ network, onClose }: { network: WifiNetworkDto | 
             <Switch checked={autoConnect} onChange={setAutoConnect} disabled={!save} label="Connect automatically" description="Reconnect at startup when in range." />
           </div>
         </form>
-      ) : flow.op ? (
-        <ConnectionProgress op={flow.op} secured={network.secured} expectChannelChange={network.apChannelImpact === 'channel-change' || network.apChannelImpact === 'band-change'} />
       ) : (
-        <p className="text-sm text-muted">Starting…</p>
+        <div className="space-y-4">
+          <Unreachable view={flow.view} lostForMs={flow.lostForMs} />
+          {flow.op ? (
+            <ConnectionProgress op={flow.op} secured={network.secured} expectChannelChange={network.apChannelImpact === 'channel-change' || network.apChannelImpact === 'band-change'} />
+          ) : (
+            <p className="text-sm text-muted">Waiting for the device…</p>
+          )}
+        </div>
       )}
     </Dialog>
   );
@@ -214,7 +256,7 @@ export function HiddenNetworkDialog({ open, onClose }: { open: boolean; onClose:
     <Dialog
       open={open}
       onClose={onClose}
-      locked={flow.running}
+      locked={flow.starting}
       title={
         <span className="flex items-center gap-2">
           <EyeOff className="h-4 w-4 text-muted" /> Connect to hidden network
@@ -225,18 +267,21 @@ export function HiddenNetworkDialog({ open, onClose }: { open: boolean; onClose:
         showForm ? (
           <>
             <Button variant="ghost" onClick={onClose}>Cancel</Button>
-            <Button variant="primary" type="submit" form="hidden-form" loading={flow.starting}>Connect</Button>
+            <Button variant="primary" type="submit" form="hidden-form" loading={flow.starting} disabled={flow.blocked}>Connect</Button>
           </>
         ) : flow.finished ? (
           <>
             <Button variant="ghost" onClick={onClose}>Close</Button>
             {flow.op?.status !== 'succeeded' && <Button variant="primary" onClick={flow.reset}>Try again</Button>}
           </>
-        ) : undefined
+        ) : (
+          <Button variant="ghost" onClick={onClose}>Continue in background</Button>
+        )
       }
     >
       {showForm ? (
         <form id="hidden-form" onSubmit={submit} className="space-y-4" noValidate>
+          {flow.blocked && <BlockedNotice />}
           <Input label="Network name (SSID)" value={ssid} onChange={(e) => setSsid(e.target.value)} error={errors.ssid} autoCapitalize="none" autoCorrect="off" data-autofocus />
           <Select label="Security" value={security} onChange={(e) => setSecurity(e.target.value as WifiSecurity)}>
             {HIDDEN_SECURITY.map((s) => (
@@ -250,9 +295,12 @@ export function HiddenNetworkDialog({ open, onClose }: { open: boolean; onClose:
             The password is sent once to the device and never displayed again.
           </p>
         </form>
-      ) : flow.op ? (
-        <ConnectionProgress op={flow.op} secured={security !== 'open'} />
-      ) : null}
+      ) : (
+        <div className="space-y-4">
+          <Unreachable view={flow.view} lostForMs={flow.lostForMs} />
+          {flow.op ? <ConnectionProgress op={flow.op} secured={security !== 'open'} /> : <p className="text-sm text-muted">Waiting for the device…</p>}
+        </div>
+      )}
     </Dialog>
   );
 }

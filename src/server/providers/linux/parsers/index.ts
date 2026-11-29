@@ -370,7 +370,9 @@ export function parseIwInfo(output: string): IwInfo {
 export interface GuardTxnRecord {
   kind: string;
   id: string;
-  deadlineEpoch: number;
+  bootId: string;
+  remainingSeconds: number;
+  fromPreviousBoot: boolean;
   wifiBackupId: string | null;
   apBackupId: string | null;
   previousChannel: number | null;
@@ -382,12 +384,14 @@ export interface GuardTxnRecord {
 export function parseGuardTxn(output: string): GuardTxnRecord | null {
   if (!output.trim() || output.trim() === 'none') return null;
   const kv = parseKeyValue(output);
-  if (!kv.ID || !kv.KIND || !kv.DEADLINE) return null;
+  if (!kv.ID || !kv.KIND || kv.REMAINING === undefined) return null;
   const opt = (v: string | undefined) => (v && v !== '-' ? v : null);
   return {
     kind: kv.KIND,
     id: kv.ID,
-    deadlineEpoch: Number(kv.DEADLINE),
+    bootId: kv.BOOT_ID ?? '',
+    remainingSeconds: Math.max(0, Number(kv.REMAINING) || 0),
+    fromPreviousBoot: kv.FROM_PREVIOUS_BOOT === '1',
     wifiBackupId: opt(kv.WIFI_BACKUP),
     apBackupId: opt(kv.AP_BACKUP),
     previousChannel: opt(kv.PREV_CHANNEL) ? Number(kv.PREV_CHANNEL) : null,

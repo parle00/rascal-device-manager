@@ -68,7 +68,17 @@ const EnvSchema = z.object({
     .regex(/^\d{1,3}(\.\d{1,3}){3}\/\d{1,2}$/, 'Must be an address with prefix, e.g. 192.168.1.1/24')
     .optional()
     .default('192.168.1.1/24'),
-  WIFI_CONNECT_TIMEOUT_SECONDS: int(45, 10, 300),
+  /** Deprecated (1.1.0): a single budget for everything. Ignored in favour of the stage budgets. */
+  WIFI_CONNECT_TIMEOUT_SECONDS: z.coerce.number().int().optional(),
+  // Independent per-stage budgets (seconds) — see docs/ARCHITECTURE.md "Time budgets".
+  WIFI_AP_SWITCH_TIMEOUT_SECONDS: int(45, 1, 600),
+  WIFI_ASSOCIATION_TIMEOUT_SECONDS: int(60, 1, 600),
+  WIFI_AUTH_TIMEOUT_SECONDS: int(60, 1, 600),
+  WIFI_DHCP_TIMEOUT_SECONDS: int(30, 1, 600),
+  WIFI_INTERNET_TIMEOUT_SECONDS: int(20, 1, 600),
+  WIFI_ROLLBACK_TIMEOUT_SECONDS: int(150, 1, 1800),
+  /** Hard upper bound for the whole connection (excluding rollback). */
+  WIFI_TOTAL_TIMEOUT_SECONDS: int(300, 1, 1800),
   AP_CONFIRM_TIMEOUT_SECONDS: int(120, 1, 900),
   AUTO_CONNECT_ON_STARTUP: bool(true),
   INTERNET_CHECK_TARGETS: csv,
@@ -121,7 +131,9 @@ export interface AppConfig {
     wifiService: string;
     apAddress: string;
     apPrefixLength: number;
-    connectTimeoutMs: number;
+    budgets: ConnectBudgets;
+    /** Set when the deprecated WIFI_CONNECT_TIMEOUT_SECONDS is present (warned at startup). */
+    legacyConnectTimeoutSeconds: number | null;
     apConfirmTimeoutMs: number;
     autoConnectOnStartup: boolean;
     internetCheckTargets: { host: string; port: number }[];
@@ -138,6 +150,17 @@ export interface AppConfig {
     guardMarginMs: number;
   };
   mock: { speed: number };
+}
+
+/** Per-stage time budgets in milliseconds (measured with the monotonic clock). */
+export interface ConnectBudgets {
+  apSwitchMs: number;
+  associationMs: number;
+  authenticationMs: number;
+  dhcpMs: number;
+  internetMs: number;
+  rollbackMs: number;
+  totalMs: number;
 }
 
 export class ConfigError extends Error {}
@@ -206,7 +229,16 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, overrides: Part
       wifiService: e.WIFI_SERVICE,
       apAddress: e.AP_ADDRESS.split('/')[0]!,
       apPrefixLength: Number(e.AP_ADDRESS.split('/')[1]),
-      connectTimeoutMs: e.WIFI_CONNECT_TIMEOUT_SECONDS * 1000,
+      budgets: {
+        apSwitchMs: e.WIFI_AP_SWITCH_TIMEOUT_SECONDS * 1000,
+        associationMs: e.WIFI_ASSOCIATION_TIMEOUT_SECONDS * 1000,
+        authenticationMs: e.WIFI_AUTH_TIMEOUT_SECONDS * 1000,
+        dhcpMs: e.WIFI_DHCP_TIMEOUT_SECONDS * 1000,
+        internetMs: e.WIFI_INTERNET_TIMEOUT_SECONDS * 1000,
+        rollbackMs: e.WIFI_ROLLBACK_TIMEOUT_SECONDS * 1000,
+        totalMs: e.WIFI_TOTAL_TIMEOUT_SECONDS * 1000,
+      },
+      legacyConnectTimeoutSeconds: e.WIFI_CONNECT_TIMEOUT_SECONDS ?? null,
       apConfirmTimeoutMs: e.AP_CONFIRM_TIMEOUT_SECONDS * 1000,
       autoConnectOnStartup: e.AUTO_CONNECT_ON_STARTUP,
       internetCheckTargets: parseTargets(e.INTERNET_CHECK_TARGETS),

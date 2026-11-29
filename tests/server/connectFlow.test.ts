@@ -161,7 +161,7 @@ describe('Wi-Fi connection flow (single radio, AP + STA)', () => {
 
     // Next guard timer tick after the deadline (fault has cleared by now).
     const guard = ctx.container.providers.guard as MockNetworkGuard;
-    env.txn = { ...env.txn!, deadlineAt: new Date(Date.now() - 1000).toISOString() };
+    env.txn = { ...env.txn!, deadlineMono: env.clock.monoNow() - 1000 };
     await guard.check();
     s = await state(li);
     expect(env.txn).toBeNull();
@@ -177,7 +177,7 @@ describe('Wi-Fi connection flow (single radio, AP + STA)', () => {
     await ctx.container.providers.guard.begin({
       id: op.id,
       kind: 'wifi.connect',
-      deadlineAt: new Date(Date.now() + 600_000).toISOString(),
+      timeoutSeconds: 600,
       wifiBackupId: snap.configBackupId,
       apBackupId: null,
       previousChannel: 6,
@@ -224,7 +224,7 @@ describe('Wi-Fi connection flow (single radio, AP + STA)', () => {
 });
 
 describe('verifyConnectedLink', () => {
-  const started = Date.parse('2026-11-29T12:00:00Z');
+  const started = 100_000; // monotonic ms since boot
   const link = (over: Partial<WifiLinkInfo>): WifiLinkInfo => ({
     state: 'connected',
     macAddress: null,
@@ -240,9 +240,10 @@ describe('verifyConnectedLink', () => {
     linkSpeedMbps: null,
     connectedSince: null,
     addressAcquiredAt: '2026-11-29T12:00:05Z',
+    addressAcquiredMono: 105_000,
     ...over,
   });
-  const expectArgs = { ssid: 'Target', bssid: 'aa:aa:aa:aa:aa:01', allowedBssids: ['aa:aa:aa:aa:aa:01', 'aa:aa:aa:aa:aa:02'], startedAtMs: started };
+  const expectArgs = { ssid: 'Target', bssid: 'aa:aa:aa:aa:aa:01', allowedBssids: ['aa:aa:aa:aa:aa:01', 'aa:aa:aa:aa:aa:02'], startedAtMono: started };
 
   it('accepts a verified link', () => {
     expect(verifyConnectedLink(link({}), expectArgs)).toEqual([]);
@@ -250,9 +251,11 @@ describe('verifyConnectedLink', () => {
   });
 
   it('rejects a stale address that existed before the attempt', () => {
-    const issues = verifyConnectedLink(link({ ipAddress: '192.168.0.115', addressAcquiredAt: '2026-11-29T11:58:00Z' }), expectArgs);
+    const issues = verifyConnectedLink(link({ ipAddress: '192.168.0.115', addressAcquiredMono: 40_000 }), expectArgs);
     expect(issues.join()).toMatch(/stale lease/);
-    expect(verifyConnectedLink(link({ addressAcquiredAt: null }), expectArgs).join()).toMatch(/stale lease/);
+    expect(verifyConnectedLink(link({ addressAcquiredMono: null }), expectArgs).join()).toMatch(/stale lease/);
+    // Wall-clock values are irrelevant: an NTP jump between the two moments changes nothing.
+    expect(verifyConnectedLink(link({ addressAcquiredAt: '2026-10-12T00:00:00Z' }), expectArgs)).toEqual([]);
   });
 
   it('rejects wrong SSID, foreign BSSID and missing address', () => {

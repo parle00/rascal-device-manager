@@ -137,7 +137,8 @@ describe('iw info and guard transaction parsers', () => {
 
   it('parses txn-status output', () => {
     expect(parseGuardTxn('none')).toBeNull();
-    const t = parseGuardTxn('KIND=wifi.connect\nID=0b8f2f8e-1111-4c4c-9d9d-123456789abc\nDEADLINE=1764417600\nWIFI_BACKUP=20261129T120000\nAP_BACKUP=-\nPREV_CHANNEL=6\nPREV_HW_MODE=g\nATTEMPTS=1');
-    expect(t).toEqual({ kind: 'wifi.connect', id: '0b8f2f8e-1111-4c4c-9d9d-123456789abc', deadlineEpoch: 1764417600, wifiBackupId: '20261129T120000', apBackupId: null, previousChannel: 6, previousHwMode: 'g', attempts: 1 });
+    const t = parseGuardTxn('KIND=wifi.connect\nID=0b8f2f8e-1111-4c4c-9d9d-123456789abc\nBOOT_ID=abc\nDEADLINE_MONO=900\nREMAINING=312\nFROM_PREVIOUS_BOOT=0\nWIFI_BACKUP=20261129T120000\nAP_BACKUP=-\nPREV_CHANNEL=6\nPREV_HW_MODE=g\nATTEMPTS=1');
+    expect(t).toEqual({ kind: 'wifi.connect', id: '0b8f2f8e-1111-4c4c-9d9d-123456789abc', bootId: 'abc', remainingSeconds: 312, fromPreviousBoot: false, wifiBackupId: '20261129T120000', apBackupId: null, previousChannel: 6, previousHwMode: 'g', attempts: 1 });
+    expect(parseGuardTxn('KIND=ap.config\nID=x\nBOOT_ID=old\nREMAINING=0\nFROM_PREVIOUS_BOOT=1')).toMatchObject({ fromPreviousBoot: true, remainingSeconds: 0 });
   });
 });

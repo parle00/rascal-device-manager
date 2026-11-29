@@ -8,7 +8,11 @@ import type { ApBand } from '@shared/types';
 export interface GuardTransaction {
   id: string;
   kind: 'wifi.connect' | 'ap.config';
-  deadlineAt: string;
+  /**
+   * Relative timeout. The guard stores it as boot id + monotonic deadline (uptime), so NTP
+   * jumps cannot expire it early or keep it alive forever.
+   */
+  timeoutSeconds: number;
   wifiBackupId: string | null;
   apBackupId: string | null;
   previousChannel: number | null;
@@ -16,12 +20,19 @@ export interface GuardTransaction {
   previousSsid: string | null;
 }
 
+export interface PendingGuardTransaction extends Omit<GuardTransaction, 'timeoutSeconds'> {
+  /** Seconds until the guard intervenes (0 when expired; 0 for a transaction of an earlier boot). */
+  remainingSeconds: number;
+  /** Recorded during an earlier boot: the change never completed (power loss / crash + reboot). */
+  fromPreviousBoot: boolean;
+}
+
 export interface INetworkGuard {
   initialize(): Promise<void>;
   dispose(): Promise<void>;
   begin(txn: GuardTransaction): Promise<void>;
   end(id: string): Promise<void>;
-  pending(): Promise<GuardTransaction | null>;
+  pending(): Promise<PendingGuardTransaction | null>;
   /** Runs the guard's own rollback now, independent of the services' rollback logic. */
   rollbackNow(): Promise<{ ok: boolean; detail: string }>;
 }

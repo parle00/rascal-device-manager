@@ -7,8 +7,8 @@
 #
 # Channel precedence:
 #   1. explicit override  — written by rascal-helper only for a panel-requested change
-#                           (/run/rascal-helper/ap-channel.override, root-owned, expiring;
-#                           /run is tmpfs so it never survives a reboot)
+#                           (/run/rascal-helper/ap-channel.override, root-owned; expiry in seconds
+#                           since boot + boot id, so NTP jumps don't matter; /run is tmpfs)
 #   2. station channel    — wlan0 associated right now (real channel from iw);
 #                           at boot, wait up to STA_WAIT_SECONDS for wlan0 to associate
 #   3. saved default      — last channel explicitly chosen in the panel's AP settings
@@ -30,7 +30,7 @@ fi
 source_=default
 channel="$DEFAULT_CHANNEL"
 hw="$DEFAULT_HW_MODE"
-uptime_s="$(cut -d. -f1 /proc/uptime)"
+uptime_s="$(rascal_uptime)"
 
 if rascal_override_read; then
   channel="$OV_CHANNEL"; hw="$OV_HW_MODE"; source_=override
@@ -54,5 +54,7 @@ fi
 
 rascal_valid_channel "$channel" "$hw" || { channel=6; hw=g; source_=fallback; }
 rascal_apply_channel "$channel" "$hw"
-rascal_write_kv_file "$CHANNEL_STATE_FILE" 0644 "CHANNEL=$channel" "HW_MODE=$hw" "SOURCE=$source_" "AT=$(date +%s)"
+rascal_write_kv_file "$CHANNEL_STATE_FILE" 0644 "CHANNEL=$channel" "HW_MODE=$hw" "SOURCE=$source_" "AT_MONO=$uptime_s"
+# A fresh start makes the configuration authoritative again: forget any pending drift.
+rm -f "$DRIFT_FILE"
 rascal_log "AP channel $channel (hw_mode=$hw) source=$source_"

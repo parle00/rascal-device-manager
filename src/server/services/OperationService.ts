@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { TERMINAL_OPERATION_STATUSES, type OperationDto, type OperationStatus, type OperationType } from '@shared/types';
 import type { Operation } from '../models';
 import type { OperationRepository } from '../repositories/OperationRepository';
+import type { Clock } from '../utils/clock';
 import type { EventBus } from '../utils/eventBus';
 import { Errors } from '../utils/errors';
 import type { Logger } from '../utils/logger';
@@ -15,6 +16,11 @@ export interface OperationPatch {
   result?: unknown;
   payload?: Record<string, unknown>;
   deadlineAt?: string | null;
+  /**
+   * Sets a deadline `ms` from now on the monotonic clock (stored with the boot id) and the
+   * matching display value in deadlineAt. `null` clears it.
+   */
+  deadlineInMs?: number | null;
 }
 
 const ACTIVE: OperationStatus[] = ['pending', 'running', 'awaiting_confirmation'];
@@ -28,7 +34,19 @@ export class OperationService {
     private readonly repo: OperationRepository,
     private readonly bus: EventBus,
     private readonly logger: Logger,
+    private readonly clock: Clock,
   ) {}
+
+  /**
+   * Remaining time of an operation deadline on the monotonic clock. 0 when the deadline was set
+   * during an earlier boot (it can no longer be honoured), null when there is no deadline.
+   */
+  remainingMs(op: Operation): number | null {
+    const mono = op.payload.deadlineMono;
+    if (typeof mono !== 'number') return null;
+    if (op.payload.deadlineBootId !== this.clock.bootId()) return 0;
+    return Math.max(0, mono - this.clock.monoNow());
+  }
 
   create(type: OperationType, payload: Record<string, unknown> = {}, stage = 'queued'): Operation {
     const now = nowIso();
@@ -76,6 +94,16 @@ export class OperationService {
     if (patch.result !== undefined) op.result = patch.result;
     if (patch.payload) op.payload = { ...op.payload, ...patch.payload };
     if (patch.deadlineAt !== undefined) op.deadlineAt = patch.deadlineAt;
+    if (patch.deadlineInMs !== undefined) {
+      if (patch.deadlineInMs === null) {
+        op.deadlineAt = null;
+        delete op.payload.deadlineMono;
+        delete op.payload.deadlineBootId;
+      } else {
+        op.deadlineAt = new Date(this.clock.wallNow() + patch.deadlineInMs).toISOString();
+        op.payload = { ...op.payload, deadlineMono: this.clock.monoNow() + patch.deadlineInMs, deadlineBootId: this.clock.bootId() };
+      }
+    }
     if (TERMINAL_OPERATION_STATUSES.includes(op.status) && !op.finishedAt) op.finishedAt = now;
     op.updatedAt = now;
     this.repo.save(op);
@@ -120,6 +148,10 @@ export class OperationService {
       history: op.history,
       result: op.result,
       deadlineAt: op.deadlineAt,
+      remainingSeconds: op.deadlineAt === null ? null : (() => {
+        const ms = this.remainingMs(op);
+        return ms === null ? null : Math.ceil(ms / 1000);
+      })(),
       createdAt: op.createdAt,
       updatedAt: op.updatedAt,
       finishedAt: op.finishedAt,

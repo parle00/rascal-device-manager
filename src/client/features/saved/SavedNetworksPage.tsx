@@ -1,9 +1,10 @@
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import { Link } from 'react-router';
-import { useQueryClient } from '@tanstack/react-query';
 import { ArrowDown, ArrowUp, Bookmark, EyeOff, Link2, Trash2 } from 'lucide-react';
-import type { SavedNetworkDto, WifiConnectResultDto } from '@shared/types';
-import { isTerminal, useConnect, useForgetSaved, useOperation, useSavedNetworks, useUpdateSaved } from '@/hooks/queries';
+import type { SavedNetworkDto } from '@shared/types';
+import { isTerminalStatus, operationToFollowFromError } from '@/lib/operationTracking';
+import { useOperationTracker } from '@/features/operations/OperationTracker';
+import { useConnect, useForgetSaved, useSavedNetworks, useUpdateSaved } from '@/hooks/queries';
 import { errorMessage } from '@/lib/api';
 import { formatRelative } from '@/lib/format';
 import { CONNECT_STAGE, SECURITY_LABEL } from '@/lib/labels';
@@ -12,24 +13,27 @@ import { Badge, Button, Card, CardHeader, ConfirmDialog, EmptyState, ErrorState,
 function useConnectSaved() {
   const connect = useConnect();
   const toast = useToast();
-  const qc = useQueryClient();
-  const [opId, setOpId] = useState<string | null>(null);
-  const { data: op } = useOperation<WifiConnectResultDto>(opId);
-
-  useEffect(() => {
-    if (!op || !isTerminal(op)) return;
-    setOpId(null);
-    void qc.invalidateQueries({ queryKey: ['wifi'] });
-    const label = CONNECT_STAGE[op.stage]?.label ?? op.stage;
-    if (op.status === 'succeeded') toast.success(label, op.message ?? undefined);
-    else toast.error(label, op.message ?? undefined);
-  }, [op, qc, toast]);
-
+  const tracker = useOperationTracker();
+  const op = tracker.op;
+  const running = tracker.trackedType === 'wifi.connect' && !!op && !isTerminalStatus(op);
   return {
-    connectingId: opId ? (connect.variables?.savedNetworkId ?? null) : connect.isPending ? (connect.variables?.savedNetworkId ?? null) : null,
-    stage: op ? (CONNECT_STAGE[op.stage]?.label ?? op.stage) : null,
+    busy: tracker.busy,
+    connectingSsid: running ? tracker.label : null,
+    stage: running && op ? (CONNECT_STAGE[op.stage]?.label ?? op.stage) : null,
     connect: (n: SavedNetworkDto) =>
-      connect.mutate({ ssid: n.ssid, savedNetworkId: n.id }, { onSuccess: (r) => setOpId(r.operationId), onError: (e) => toast.error('Could not connect', errorMessage(e)) }),
+      connect.mutate(
+        { ssid: n.ssid, savedNetworkId: n.id },
+        {
+          onSuccess: (r) => tracker.track(r.operationId, 'wifi.connect', n.ssid),
+          onError: (e) => {
+            const existing = operationToFollowFromError(e);
+            if (existing) {
+              tracker.track(existing, 'wifi.connect');
+              toast.info('Another network operation is in progress', 'Following it now.');
+            } else toast.error('Could not connect', errorMessage(e));
+          },
+        },
+      ),
   };
 }
 
@@ -38,7 +42,7 @@ export function SavedNetworksPage() {
   const update = useUpdateSaved();
   const forget = useForgetSaved();
   const toast = useToast();
-  const { connect, connectingId, stage } = useConnectSaved();
+  const { connect, connectingSsid, stage, busy } = useConnectSaved();
   const [toForget, setToForget] = useState<SavedNetworkDto | null>(null);
 
   const move = (index: number, dir: -1 | 1) => {
@@ -101,7 +105,7 @@ export function SavedNetworksPage() {
                     </div>
                     <p className="mt-0.5 text-xs text-subtle">
                       {SECURITY_LABEL[n.security]} · last connected {formatRelative(n.lastConnectedAt)}
-                      {connectingId === n.id && stage && <span className="text-accent"> · {stage}…</span>}
+                      {connectingSsid === n.ssid && stage && <span className="text-accent"> · {stage}…</span>}
                     </p>
                   </div>
                 </div>
@@ -114,7 +118,7 @@ export function SavedNetworksPage() {
                     />
                   </div>
                   <div className="flex gap-1.5">
-                    <Button size="sm" variant="outline" icon={<Link2 className="h-3.5 w-3.5" />} disabled={n.connected || connectingId !== null} loading={connectingId === n.id} onClick={() => connect(n)}>
+                    <Button size="sm" variant="outline" icon={<Link2 className="h-3.5 w-3.5" />} disabled={n.connected || busy} loading={connectingSsid === n.ssid} onClick={() => connect(n)}>
                       Connect
                     </Button>
                     <Button size="icon" variant="ghost" className="h-8 w-8" onClick={() => setToForget(n)} aria-label={`Forget ${n.ssid}`}>

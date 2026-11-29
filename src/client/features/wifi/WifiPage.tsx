@@ -3,6 +3,11 @@ import { useQueryClient } from '@tanstack/react-query';
 import { ChevronDown, ChevronUp, EyeOff, FlaskConical, Globe, Lock, LockOpen, RefreshCw, Search, Unplug, Wifi, WifiOff } from 'lucide-react';
 import type { WifiNetworkDto, WifiStatusDto } from '@shared/types';
 import { isTerminal, useDisconnect, useMeta, useOperation, useScan, useWifiNetworks, useWifiStatus } from '@/hooks/queries';
+import { useMutation, useQueryClient as useQc } from '@tanstack/react-query';
+import { api } from '@/lib/api';
+import { useNow } from '@/hooks/useNow';
+import { secondsLeft } from '@/lib/operationTracking';
+import { useOperationTracker } from '@/features/operations/OperationTracker';
 import { errorMessage } from '@/lib/api';
 import { cn } from '@/lib/cn';
 import { formatRelative } from '@/lib/format';
@@ -12,7 +17,46 @@ import { ConnectDialog, HiddenNetworkDialog } from './ConnectDialogs';
 
 type SortKey = 'signal' | 'name';
 
+function GuardBanner({ status, receivedAt }: { status: WifiStatusDto; receivedAt: number }) {
+  const now = useNow();
+  const qc = useQc();
+  const toast = useToast();
+  const recover = useMutation({
+    mutationFn: () => api.post<{ ok: boolean; detail: string; localAccess: boolean }>('/wifi/recover'),
+    onSuccess: (r) => {
+      void qc.invalidateQueries({ queryKey: ['wifi'] });
+      void qc.invalidateQueries({ queryKey: ['ap'] });
+      if (r.ok) toast.success('Previous configuration restored', r.detail);
+      else toast.error('Recovery did not complete', r.detail);
+    },
+    onError: (e) => toast.error('Recovery could not be started', errorMessage(e)),
+  });
+  if (!status.networkGuard.pending) return null;
+  const left = secondsLeft(status.networkGuard.remainingSeconds, receivedAt, now);
+  if (status.activeOperationId) {
+    return (
+      <Alert tone="info" title="This network change is protected by the independent network guard">
+        If the panel stops responding, the previous configuration is restored automatically.
+      </Alert>
+    );
+  }
+  return (
+    <Alert
+      tone="warning"
+      title="The last rollback could not be verified"
+      action={
+        <Button size="sm" variant="primary" loading={recover.isPending} onClick={() => recover.mutate()}>
+          Retry recovery now
+        </Button>
+      }
+    >
+      The network guard will restore the previous configuration {left > 0 ? `in about ${Math.ceil(left / 60)} min` : 'shortly'}. The local panel remains available. New connections are blocked until then.
+    </Alert>
+  );
+}
+
 function CurrentConnection({ status }: { status: WifiStatusDto }) {
+  const tracker = useOperationTracker();
   const [expanded, setExpanded] = useState(false);
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [opId, setOpId] = useState<string | null>(null);
@@ -91,7 +135,7 @@ function CurrentConnection({ status }: { status: WifiStatusDto }) {
           <Button size="sm" variant="ghost" onClick={() => setExpanded((v) => !v)} icon={expanded ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}>
             Details
           </Button>
-          <Button size="sm" variant="outline" icon={<Unplug className="h-3.5 w-3.5" />} onClick={() => setConfirmOpen(true)}>
+          <Button size="sm" variant="outline" icon={<Unplug className="h-3.5 w-3.5" />} onClick={() => setConfirmOpen(true)} disabled={tracker.busy}>
             Disconnect
           </Button>
         </div>
@@ -185,6 +229,7 @@ function MockScenarios() {
     ['TP-Link_8A3F', 'tplink8a3f', 'Authenticates, DHCP fails → Connection Failed'],
     ['FarAway-AP', 'faraway123', 'Network Unavailable (may disappear from scans)'],
     ['Neighbor-Network', 'unknown', 'Incorrect Password'],
+    ['Slow-Auth-AP', 'slow-auth-1', 'Handshake takes 43 s, DHCP 20 s → succeeds within the stage budgets'],
     ['Rollback-Fail-Test', 'anything', 'Incorrect Password + rollback cannot be verified → network guard finishes later'],
     ['Rascal-Hidden', 'hidden-pass', 'Hidden network (use “Hidden network”)'],
     ['Radar-Zone-5G / Corporate-WLAN', '—', 'Unsupported (DFS channel / Enterprise)'],
@@ -225,6 +270,7 @@ function MockScenarios() {
 
 export function WifiPage() {
   const status = useWifiStatus(true);
+  const tracker = useOperationTracker();
   const networks = useWifiNetworks();
   const scan = useScan();
   const { data: meta } = useMeta();
@@ -246,6 +292,7 @@ export function WifiPage() {
   }, [networks.data, search, sort]);
 
   const scanning = networks.data?.scanning || scan.isPending;
+  const busy = tracker.busy || !!status.data?.networkGuard.pending;
   const onScan = () => scan.mutate(undefined, { onError: (e) => toast.error('Scan failed', errorMessage(e)) });
 
   const onSelect = (n: WifiNetworkDto) => {
@@ -260,10 +307,10 @@ export function WifiPage() {
         description="Connect the device to a nearby wireless network for Internet access."
         actions={
           <>
-            <Button size="sm" variant="outline" icon={<EyeOff className="h-3.5 w-3.5" />} onClick={() => setHiddenOpen(true)}>
+            <Button size="sm" variant="outline" icon={<EyeOff className="h-3.5 w-3.5" />} onClick={() => setHiddenOpen(true)} disabled={busy}>
               Hidden network
             </Button>
-            <Button size="sm" variant="primary" icon={<RefreshCw className={cn('h-3.5 w-3.5', scanning && 'animate-spin')} />} onClick={onScan} disabled={scanning}>
+            <Button size="sm" variant="primary" icon={<RefreshCw className={cn('h-3.5 w-3.5', scanning && 'animate-spin')} />} onClick={onScan} disabled={scanning || busy}>
               {scanning ? 'Scanning…' : 'Scan'}
             </Button>
           </>
@@ -271,13 +318,7 @@ export function WifiPage() {
       />
 
       <div className="space-y-4">
-        {status.data?.networkGuard.pending && (
-          <Alert tone="warning" title="A network change is being protected by the independent network guard">
-            {status.data.activeOperationId
-              ? 'A connection change is in progress. If the panel stops responding, the previous configuration is restored automatically.'
-              : `The last rollback could not be verified. The network guard will restore the previous configuration${status.data.networkGuard.deadlineAt ? ` by ${new Date(status.data.networkGuard.deadlineAt).toLocaleTimeString()}` : ''}. The local panel remains available.`}
-          </Alert>
-        )}
+        {status.data && <GuardBanner status={status.data} receivedAt={status.dataUpdatedAt} />}
         {status.data ? <CurrentConnection status={status.data} /> : status.isLoading ? <Card className="p-5"><SkeletonRows rows={1} /></Card> : null}
 
         <Card>

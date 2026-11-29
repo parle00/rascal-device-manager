@@ -17,6 +17,7 @@ import { OperationService } from './services/OperationService';
 import { SystemService } from './services/SystemService';
 import { WifiService } from './services/WifiService';
 import { KeyedLock, TaskTracker } from './utils/async';
+import { Clock } from './utils/clock';
 import { deriveWpaPsk } from './utils/crypto';
 import { EventBus } from './utils/eventBus';
 import { createLogger, type Logger } from './utils/logger';
@@ -27,6 +28,7 @@ export interface AppContainer {
   db: Db;
   bus: EventBus;
   tasks: TaskTracker;
+  clock: Clock;
   providers: DeviceProviders;
   repositories: {
     users: UserRepository;
@@ -55,6 +57,7 @@ export async function createContainer(config: AppConfig): Promise<AppContainer> 
   const bus = new EventBus();
   const lock = new KeyedLock();
   const tasks = new TaskTracker();
+  const clock = new Clock();
 
   const repositories = {
     users: new UserRepository(db),
@@ -65,15 +68,18 @@ export async function createContainer(config: AppConfig): Promise<AppContainer> 
     audit: new AuditLogRepository(db),
   };
 
-  const providers = await createProviders(config, repositories.settings, logger.child('provider'));
+  const providers = await createProviders(config, repositories.settings, logger.child('provider'), clock);
+  if (config.network.legacyConnectTimeoutSeconds !== null) {
+    logger.warn(`WIFI_CONNECT_TIMEOUT_SECONDS=${config.network.legacyConnectTimeoutSeconds} is deprecated and ignored; use the per-stage WIFI_*_TIMEOUT_SECONDS budgets`);
+  }
 
   const audit = new AuditService(repositories.audit, logger.child('audit'));
-  const operations = new OperationService(repositories.operations, bus, logger.child('ops'));
-  const auth = new AuthService(config, repositories.users, repositories.sessions, new LoginRateLimiter(config.security.login), audit, logger.child('auth'));
+  const operations = new OperationService(repositories.operations, bus, logger.child('ops'), clock);
+  const auth = new AuthService(config, repositories.users, repositories.sessions, new LoginRateLimiter(config.security.login, clock), audit, logger.child('auth'), clock);
   const connectivity = new ConnectivityService(providers.wifi, config.network.internetCheckIntervalMs, logger.child('internet'));
-  const accessPoint = new AccessPointService(providers.accessPoint, providers.wifi, operations, lock, audit, bus, config, logger.child('ap'), tasks, providers.guard);
-  const wifi = new WifiService(providers.wifi, accessPoint, repositories.savedNetworks, operations, connectivity, lock, audit, bus, config, logger.child('wifi'), tasks, providers.guard);
-  const system = new SystemService(providers.system, operations, audit, bus, config);
+  const accessPoint = new AccessPointService(providers.accessPoint, providers.wifi, operations, lock, audit, bus, config, logger.child('ap'), tasks, providers.guard, clock);
+  const wifi = new WifiService(providers.wifi, accessPoint, repositories.savedNetworks, operations, connectivity, lock, audit, bus, config, logger.child('wifi'), tasks, providers.guard, clock);
+  const system = new SystemService(providers.system, operations, audit, bus, config, clock);
   const dashboard = new DashboardService(system, wifi, accessPoint);
 
   return {
@@ -82,6 +88,7 @@ export async function createContainer(config: AppConfig): Promise<AppContainer> 
     db,
     bus,
     tasks,
+    clock,
     providers,
     repositories,
     services: { audit, auth, operations, connectivity, accessPoint, wifi, system, dashboard },

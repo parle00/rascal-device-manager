@@ -157,6 +157,11 @@ export interface NetworkGuardStatusDto {
   pending: boolean;
   kind: 'wifi.connect' | 'ap.config' | null;
   deadlineAt: string | null;
+  /**
+   * Seconds until the guard intervenes, measured on the device's monotonic clock.
+   * Clients must use this (not deadlineAt): the device has no RTC and its wall clock can be off.
+   */
+  remainingSeconds: number | null;
 }
 
 export interface WifiConnectRequest {
@@ -285,6 +290,8 @@ export interface OperationDto<TResult = unknown> {
   history: OperationHistoryEntryDto[];
   result: TResult | null;
   deadlineAt: string | null;
+  /** Monotonic, server-computed time left until deadlineAt (null if none). Prefer this for countdowns. */
+  remainingSeconds: number | null;
   createdAt: string;
   updatedAt: string;
   finishedAt: string | null;
@@ -339,14 +346,26 @@ export interface ApCapabilitiesDto {
 export interface PendingApChangeDto {
   operationId: string;
   deadlineAt: string;
+  /** Monotonic, server-computed seconds left. Prefer this over deadlineAt. */
+  remainingSeconds: number;
   changedFields: string[];
 }
 
 /** degraded = hostapd runs but the AP IP or DHCP is missing (clients cannot reach the panel). */
 export type AccessPointState = 'active' | 'degraded' | 'inactive' | 'restarting' | 'error';
 
+/**
+ * healthy    broadcast + AP address + DHCP up, channel information consistent
+ * degraded   local access works, but something is inconsistent (e.g. hostapd's channel is stale)
+ * recovering a restart / recovery is in progress
+ * unhealthy  local access is broken (no broadcast, no AP address or no DHCP)
+ */
+export type ApHealthState = 'healthy' | 'degraded' | 'recovering' | 'unhealthy';
+
 /** AP health is more than "service active": broadcast + AP address + DHCP must all be up. */
 export interface ApHealthDto {
+  state: ApHealthState;
+  /** True when local access works (healthy or degraded). */
   healthy: boolean;
   serviceActive: boolean;
   broadcasting: boolean;
@@ -356,7 +375,12 @@ export interface ApHealthDto {
   hostapdChannel: number | null;
   /** Channel the physical interface is really on (iw). Authoritative. */
   radioChannel: number | null;
+  /** Channel written in the managed hostapd configuration (used on the next AP start). */
+  configChannel: number | null;
+  /** Hard problems: local access is broken. */
   issues: string[];
+  /** Soft problems: local access works but information is inconsistent. Never trigger restarts. */
+  warnings: string[];
   checkedAt: string;
 }
 

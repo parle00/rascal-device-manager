@@ -44,6 +44,10 @@ class FakeDevice implements ICommandRunner {
   flushBroken = false;
   /** DHCP server that hands out the same address again (common for the same MAC). */
   fixedIp: string | null = null;
+  /** Extra status polls spent in 4WAY_HANDSHAKE (simulates a slow WPA handshake). */
+  extraAuthPolls = 0;
+  /** Real wpa_supplicant passes through a short AUTHENTICATING (802.11 open auth) before ASSOCIATING. */
+  openAuthStep = false;
   air: Bss[] = [];
 
   helper(sub: HelperSubcommand, args: readonly string[] = [], options: RunOptions = {}): Promise<CommandResult> {
@@ -72,13 +76,19 @@ class FakeDevice implements ICommandRunner {
     const net = this.networks.find((n) => n.id === this.pending!.id)!;
     const bss = this.air.find((b) => b.ssid === net.ssid);
     this.pending.step++;
+    if (this.openAuthStep && this.pending.step === 1) {
+      this.state = 'AUTHENTICATING';
+      return;
+    }
+    const step = this.openAuthStep ? this.pending.step - 1 : this.pending.step;
     if (!bss) {
       this.state = 'SCANNING';
       return;
     }
-    if (this.pending.step === 1) this.state = 'ASSOCIATING';
-    else if (this.pending.step === 2) this.state = '4WAY_HANDSHAKE';
-    else if (this.pending.step === 3) {
+    const authDone = 3 + this.extraAuthPolls;
+    if (step === 1) this.state = 'ASSOCIATING';
+    else if (step >= 2 && step < authDone) this.state = '4WAY_HANDSHAKE';
+    else if (step === authDone) {
       if (net.keyMgmt === 'NONE' || net.secret === bss.psk) {
         this.state = 'COMPLETED';
         this.current = net.id;
@@ -173,6 +183,7 @@ class FakeDevice implements ICommandRunner {
 const config = loadConfig({}, { DEVICE_MODE: 'linux', LINUX_ALLOW_SYSTEM_CHANGES: 'true', WIFI_CONNECT_TIMEOUT_SECONDS: '10', DATABASE_FILE: ':memory:' });
 const logger = createLogger('test');
 const signal = new AbortController().signal;
+const budgets = { associationMs: 300, authenticationMs: 300, dhcpMs: 40 };
 
 describe('LinuxWifiProvider with a simulated wpa_supplicant', () => {
   let dev: FakeDevice;
@@ -197,11 +208,11 @@ describe('LinuxWifiProvider with a simulated wpa_supplicant', () => {
     dev.current = 0;
     dev.state = 'COMPLETED';
     dev.ip = '10.187.0.50';
-    wifi = new LinuxWifiProvider(dev, config, logger, { pollMs: 1, scanWaitMs: 1, dhcpTimeoutMs: 30 });
+    wifi = new LinuxWifiProvider(dev, config, logger, { pollMs: 1, scanWaitMs: 1 });
   });
 
   const connect = async (ssid: string, psk: string) =>
-    wifi.connect({ ssid, security: 'wpa2-psk', hidden: false, credential: { kind: 'psk', pskHex: psk }, priority: 9, signal }, () => undefined);
+    wifi.connect({ ssid, security: 'wpa2-psk', hidden: false, credential: { kind: 'psk', pskHex: psk }, priority: 9, budgets, signal }, () => undefined);
 
   it('snapshot captures priorities, enabled flags and a config backup', async () => {
     const snap = await wifi.snapshot();
@@ -276,12 +287,50 @@ describe('LinuxWifiProvider with a simulated wpa_supplicant', () => {
     if (res.ok) expect(res.link.ipAddress).toBe('10.187.0.50');
   });
 
+  it('a slow handshake inside its own budget is followed by a successful DHCP phase', async () => {
+    await wifi.snapshot();
+    await wifi.suspend();
+    dev.extraAuthPolls = 40; // long 4WAY_HANDSHAKE (like the 43 s seen on the device, scaled)
+    const res = await wifi.connect(
+      { ssid: 'Home', security: 'wpa2-psk', hidden: false, credential: { kind: 'psk', pskHex: homePsk }, priority: 9, budgets: { associationMs: 300, authenticationMs: 2000, dhcpMs: 300 }, signal },
+      () => undefined,
+    );
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.timings).toMatchObject({ handshakeAttempts: 1 });
+    expect(res.timings!.authenticationMs).toBeGreaterThan(res.timings!.associationMs ?? 0);
+    expect(res.timings!.dhcpMs).not.toBeNull();
+    expect(res.timings!.states.some((s) => s.startsWith('4WAY_HANDSHAKE@'))).toBe(true);
+  });
+
+  it('does not count the 802.11 open-system AUTHENTICATING step of WPA2 as a WPA authentication', async () => {
+    await wifi.suspend();
+    dev.openAuthStep = true;
+    const res = await connect('Home', homePsk);
+    expect(res.ok).toBe(true);
+    if (res.ok) {
+      expect(res.timings!.handshakeAttempts).toBe(1);
+      expect(res.timings!.states[0]).toMatch(/^AUTHENTICATING@/);
+    }
+  });
+
+  it('reports the authentication phase when the handshake exceeds its budget', async () => {
+    await wifi.suspend();
+    dev.extraAuthPolls = 100_000;
+    const res = await wifi.connect(
+      { ssid: 'Home', security: 'wpa2-psk', hidden: false, credential: { kind: 'psk', pskHex: homePsk }, priority: 9, budgets: { associationMs: 300, authenticationMs: 25, dhcpMs: 300 }, signal },
+      () => undefined,
+    );
+    expect(res).toMatchObject({ ok: false, reason: 'timeout', phase: 'authentication' });
+    if (!res.ok) expect(res.message).toMatch(/Authentication did not complete/);
+  });
+
   it('reports network unavailable for SSIDs that are not in the air', async () => {
     await wifi.suspend();
     const res = await connect('Ghost', 'a'.repeat(64));
     expect(res.ok).toBe(false);
     if (!res.ok) expect(['network_unavailable', 'timeout']).toContain(res.reason);
-  }, 15_000);
+  });
 
   it('verifyRestored fails when a temporary entry is left behind', async () => {
     const snap: WifiSnapshot = await wifi.snapshot();

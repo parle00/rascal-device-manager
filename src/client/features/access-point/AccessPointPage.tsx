@@ -4,6 +4,7 @@ import { AlertTriangle, CheckCircle2, Lock, Radio, RotateCcw, Save, ShieldCheck,
 import type { AccessPointConfigDto, AccessPointConfigUpdateRequest, ApBand, ApSecurity } from '@shared/types';
 import { AP_CHANNELS_24, AP_CHANNELS_5, channelToFrequency, ipToInt, isValidIPv4, isValidSsid, isValidSubnetMask, isValidWpaPassphrase, sameSubnet } from '@shared/network';
 import { isTerminal, useApConfig, useApStatus, useOperation, useUpdateApConfig } from '@/hooks/queries';
+import { useOperationTracker } from '@/features/operations/OperationTracker';
 import { ApiError, errorMessage } from '@/lib/api';
 import { formatDuration } from '@/lib/format';
 import { SECURITY_LABEL } from '@/lib/labels';
@@ -74,6 +75,7 @@ export function AccessPointPage() {
   const status = useApStatus(4000);
   const config = useApConfig();
   const update = useUpdateApConfig();
+  const tracker = useOperationTracker();
   const qc = useQueryClient();
   const toast = useToast();
   const [form, setForm] = useState<FormState | null>(null);
@@ -106,6 +108,8 @@ export function AccessPointPage() {
   const locked = !!status.data?.channelLockedBySta;
   const pending = !!status.data?.pendingChange;
   const applying = !!opId;
+  // Another network operation (e.g. a Wi-Fi connection or its rollback) is running.
+  const otherBusy = tracker.busy && !applying && !status.data?.pendingChange;
 
   if (config.isLoading || status.isLoading || !form) {
     return (
@@ -150,7 +154,11 @@ export function AccessPointPage() {
           <CardHeader
             icon={<Radio className="h-4 w-4" />}
             title="Status"
-            actions={<Badge tone={s.state === 'active' ? 'success' : s.state === 'restarting' || s.state === 'degraded' ? 'warning' : 'danger'} dot>{s.state === 'active' ? 'Broadcasting' : s.state === 'restarting' ? 'Restarting' : s.state === 'degraded' ? 'Degraded' : s.state}</Badge>}
+            actions={
+              <Badge tone={s.health.state === 'healthy' ? 'success' : s.health.state === 'unhealthy' ? 'danger' : 'warning'} dot>
+                {s.health.state === 'healthy' ? 'Healthy' : s.health.state === 'degraded' ? 'Degraded' : s.health.state === 'recovering' ? 'Recovering' : 'Unhealthy'}
+              </Badge>
+            }
           />
           <CardBody className="space-y-4">
             <ul className="grid grid-cols-2 gap-2 text-xs" aria-label="Access point health">
@@ -166,9 +174,14 @@ export function AccessPointPage() {
                 </li>
               ))}
             </ul>
-            {s.health.radioChannel !== null && s.health.hostapdChannel !== null && s.health.radioChannel !== s.health.hostapdChannel && (
-              <p className="text-xs text-warning">hostapd reports channel {s.health.hostapdChannel}, the radio is physically on channel {s.health.radioChannel}.</p>
+            {s.health.warnings.length > 0 && (
+              <ul className="space-y-1 text-xs text-warning">
+                {s.health.warnings.map((w) => (
+                  <li key={w}>{w}</li>
+                ))}
+              </ul>
             )}
+            {s.health.state === 'degraded' && <p className="text-xs text-muted">Local access works. The physical channel is authoritative; the configuration is synced automatically without restarting the access point.</p>}
             <KeyValue
               items={[
                 { label: 'SSID', value: s.ssid },
@@ -277,7 +290,7 @@ export function AccessPointPage() {
                 >
                   Discard
                 </Button>
-                <Button type="submit" variant="primary" icon={<Save className="h-4 w-4" />} disabled={!changedKeys.length || pending} loading={applying}>
+                <Button type="submit" variant="primary" icon={<Save className="h-4 w-4" />} disabled={!changedKeys.length || pending || otherBusy} loading={applying}>
                   Apply changes
                 </Button>
               </div>

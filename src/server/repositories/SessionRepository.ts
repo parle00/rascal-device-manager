@@ -11,6 +11,9 @@ interface SessionRow {
   expires_at: string;
   ip: string | null;
   user_agent: string | null;
+  boot_id: string | null;
+  created_mono: number | null;
+  last_seen_mono: number | null;
 }
 
 const toSession = (r: SessionRow): Session => ({
@@ -22,6 +25,9 @@ const toSession = (r: SessionRow): Session => ({
   expiresAt: r.expires_at,
   ip: r.ip,
   userAgent: r.user_agent,
+  bootId: r.boot_id,
+  createdMono: r.created_mono,
+  lastSeenMono: r.last_seen_mono,
 });
 
 export class SessionRepository {
@@ -30,8 +36,8 @@ export class SessionRepository {
   create(session: Session): void {
     this.db
       .prepare(
-        `INSERT INTO sessions (id, user_id, csrf_token, created_at, last_seen_at, expires_at, ip, user_agent)
-         VALUES (@id, @userId, @csrfToken, @createdAt, @lastSeenAt, @expiresAt, @ip, @userAgent)`,
+        `INSERT INTO sessions (id, user_id, csrf_token, created_at, last_seen_at, expires_at, ip, user_agent, boot_id, created_mono, last_seen_mono)
+         VALUES (@id, @userId, @csrfToken, @createdAt, @lastSeenAt, @expiresAt, @ip, @userAgent, @bootId, @createdMono, @lastSeenMono)`,
       )
       .run(session);
   }
@@ -41,8 +47,8 @@ export class SessionRepository {
     return row ? toSession(row) : null;
   }
 
-  touch(id: string, at = nowIso()): void {
-    this.db.prepare('UPDATE sessions SET last_seen_at = ? WHERE id = ?').run(at, id);
+  touch(id: string, lastSeenMono: number, at = nowIso()): void {
+    this.db.prepare('UPDATE sessions SET last_seen_at = ?, last_seen_mono = ? WHERE id = ?').run(at, Math.round(lastSeenMono), id);
   }
 
   delete(id: string): void {
@@ -65,9 +71,14 @@ export class SessionRepository {
       .run(userId, userId, keep).changes;
   }
 
-  deleteExpired(idleCutoffIso: string): number {
+  /** Removes sessions of earlier boots and sessions past their monotonic limits. */
+  deleteExpired(bootId: string, nowMono: number, ttlMs: number, idleMs: number): number {
     return this.db
-      .prepare('DELETE FROM sessions WHERE expires_at <= ? OR last_seen_at <= ?')
-      .run(nowIso(), idleCutoffIso).changes;
+      .prepare(
+        `DELETE FROM sessions WHERE boot_id IS NULL OR boot_id <> ?
+           OR created_mono IS NULL OR ? - created_mono >= ?
+           OR last_seen_mono IS NULL OR ? - last_seen_mono >= ?`,
+      )
+      .run(bootId, Math.round(nowMono), ttlMs, Math.round(nowMono), idleMs).changes;
   }
 }

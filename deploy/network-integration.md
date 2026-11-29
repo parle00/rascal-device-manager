@@ -1,6 +1,6 @@
 # Ağ Entegrasyonu Rehberi (Linux Mode)
 
-Bu belge, Rascal Device Manager'ın gerçek Raspberry Pi üzerinde **Linux Mode** ile çalıştırılması için gereken manuel adımları anlatır. Kurulu bir 1.0.0 cihazını yükseltiyorsanız önce [MIGRATION-1.1.md](MIGRATION-1.1.md) rehberine bakın. Kurulum script'i (`scripts/install.sh`) bu adımların **hiçbirini** otomatik yapmaz: hostapd, dnsmasq, Netplan, wpa_supplicant ve mevcut `rascal-ap` / `rascal-dhcp` servisleri olduğu gibi bırakılır.
+Bu belge, Rascal Device Manager'ın gerçek Raspberry Pi üzerinde **Linux Mode** ile çalıştırılması için gereken manuel adımları anlatır. Kurulu cihazları yükseltmek için: 1.0.0 → [MIGRATION-1.1.md](MIGRATION-1.1.md), 1.1.0 → [MIGRATION-1.1.1.md](MIGRATION-1.1.1.md). Kurulum script'i (`scripts/install.sh`) bu adımların **hiçbirini** otomatik yapmaz: hostapd, dnsmasq, Netplan, wpa_supplicant ve mevcut `rascal-ap` / `rascal-dhcp` servisleri olduğu gibi bırakılır.
 
 > **Altın kural:** Her adımı cihaza fiziksel erişiminiz varken (klavye + monitör veya seri konsol) uygulayın. Wi-Fi yapılandırması hatalı olursa SSH ve panel erişimi aynı anda kaybolabilir.
 
@@ -178,11 +178,50 @@ sudo /usr/local/lib/rascal-device-manager/rascal-network-guard status
 journalctl -t rascal-network-guard -n 50
 ```
 
+### Süre bütçeleri (1.1.1)
+
+| Aşama | Ayar | Varsayılan |
+|---|---|---|
+| AP kanal değişimi + hazır olma | `WIFI_AP_SWITCH_TIMEOUT_SECONDS` | 45 sn |
+| Association (tarama dahil) | `WIFI_ASSOCIATION_TIMEOUT_SECONDS` | 60 sn |
+| WPA/SAE kimlik doğrulama | `WIFI_AUTH_TIMEOUT_SECONDS` | 60 sn |
+| DHCP | `WIFI_DHCP_TIMEOUT_SECONDS` | 30 sn |
+| İnternet kontrolü (başarısızlık değildir) | `WIFI_INTERNET_TIMEOUT_SECONDS` | 20 sn |
+| Rollback (önceki ağa yeniden bağlanma dahil) | `WIFI_ROLLBACK_TIMEOUT_SECONDS` | 150 sn |
+| Tüm bağlantı için üst sınır | `WIFI_TOTAL_TIMEOUT_SECONDS` | 300 sn |
+| Guard transaction süresi | TOTAL + ROLLBACK + `GUARD_MARGIN_SECONDS` | 540 sn |
+
+Guard süresi her zaman panelin kendi bütçelerinden uzundur; panel çalıştığı sürece guard onunla yarışmaz. Aşama logları: `journalctl -u rascal-device-manager | grep 'connect:'`.
+
+WPA2/WPA3 seçimi: WPA2 ve WPA2/WPA3 geçiş ağlarına `WPA-PSK` (türetilmiş PSK) ile bağlanılır (brcmfmac'ta en uyumlu yol). Yalnızca WPA3 ağlarda `SAE` + `ieee80211w=2` kullanılır. El sıkışma tekrarları `connect: authentication repeated` olarak loglanır; WPA2'deki kısa 802.11 `AUTHENTICATING` adımı tekrar sayılmaz.
+
+### Zaman ve RTC
+
+Cihazda RTC yoktur: internetsiz açılışta saat eski bir tarihle başlar, NTP onu haftalarca ileri atabilir. Bu yüzden:
+
+- Node.js tüm süreleri **monotonic** saatle ölçer (boot'tan beri geçen ms); kalıcı kayıtlarda boot ID saklanır.
+- Shell tarafı (`helper`, guard, setup) `/proc/uptime` + `/proc/sys/kernel/random/boot_id` kullanır. Transaction ve override dosyaları `BOOT_ID` + `DEADLINE_MONO`/`EXPIRES_MONO` içerir; önceki boot'a ait transaction açılışta geri alınır, override geçersizdir.
+- Oturumlar boot'a bağlıdır (reboot sonrası tekrar giriş); cookie'de `Expires` yoktur.
+- Arayüzdeki geri sayımlar sunucunun hesapladığı `remainingSeconds` değerini kullanır (cihazın duvar saati telefonla uyuşmayabilir).
+- Duvar saati yalnızca log, audit ve geçmiş kayıtlarında kullanılır.
+
+### Kanal tutarlılığı ve guard durumları
+
+`iw dev ap0 info` fiziksel kanalı esastır. STA kendiliğinden başka kanala bağlanınca (otomatik bağlantı, roaming, reboot) AP yayını devam eder ama `hostapd_cli status` ve `hostapd-ap0.conf` eski kanalı gösterebilir:
+
+1. Panel ve guard bunu **degraded** olarak raporlar (yerel erişim çalışıyor) — AP yeniden başlatılmaz.
+2. Uyumsuzluk `DRIFT_DEBOUNCE_SECONDS` (60 sn) boyunca sürerse guard `hostapd-ap0.conf`'a fiziksel kanalı yazar ve `ap-channel.state`'i `SOURCE=sync` yapar — **restart yok**. `hostapd_cli` eski değeri bir sonraki AP başlangıcına kadar göstermeye devam edebilir; bu yalnızca bilgi notudur.
+3. Yalnızca gerçek arıza (yayın yok, AP adresi yok, DHCP yok) kurtarma restart'ı tetikler: en az `RECOVERY_MIN_INTERVAL` (120 sn) aralıkla, `RECOVERY_MAX_QUICK` (3) başarısızlıktan sonra `RECOVERY_BACKOFF` (600 sn).
+
+Durum: `/run/rascal-helper/guard.state` (`STATE=healthy|degraded|recovering|unhealthy`). Ortak kilit: `/run/rascal-helper/network.lock` — helper'ın tüm değişiklik komutları bekler, guard tick'i kilit meşgulse atlanır.
+
+Aynı kanal ve bantta hedef ağa geçişte AP yeniden başlatılmaz. Farklı kanala geçişte `AP_CHANNEL_SWITCH=csa` ile hostapd CHAN_SWITCH denenebilir (varsayılan kapalı, Pi'de doğrulanmadı, aynı bant, `iw` ile doğrulanır, olmazsa restart). Bant değişimi her zaman restart'tır.
+
 ### Kanal override'ı ve normal açılış
 
 | Durum | `rascal-ap-setup.sh` kanal kaynağı |
 |---|---|
-| Panel kanal değişimi istedi | `override` — `/run/rascal-helper/ap-channel.override` (root, süreli; tmpfs → reboot'ta silinir) |
+| Panel kanal değişimi istedi | `override` — `/run/rascal-helper/ap-channel.override` (root; süre `/proc/uptime` + boot ID ile; tmpfs → reboot'ta silinir) |
 | wlan0 bağlı | `sta` — `iw dev wlan0 info` gerçek kanalı (açılışta `STA_WAIT_SECONDS` beklenir) |
 | Panelde AP kanalı seçildi | `saved-default` — `/var/lib/rascal-helper/ap-default-channel` |
 | Hiçbiri | `DEFAULT_CHANNEL` = 6 → bağımsız AP |

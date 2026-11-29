@@ -88,7 +88,7 @@ describe('authentication', () => {
 
   it('expires idle sessions', async () => {
     const li = await login(ctx);
-    ctx.container.db.prepare("UPDATE sessions SET last_seen_at = '2000-01-01T00:00:00.000Z'").run();
+    ctx.container.clock.advanceMono(31 * 60_000); // monotonic idle time, not wall clock
     await li.agent.get('/api/auth/me').expect(401);
   });
 });

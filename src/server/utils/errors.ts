@@ -23,9 +23,11 @@ export const Errors = {
     new AppError(403, 'PASSWORD_CHANGE_REQUIRED', 'You must change the initial password before continuing'),
   notFound: (message = 'Resource not found') => new AppError(404, 'NOT_FOUND', message),
   conflict: (message: string, details?: unknown) => new AppError(409, 'CONFLICT', message, details),
-  operationInProgress: (operationId: string | null) =>
+  /** `operationId` is only exposed when it is a real, pollable operation (UUID). */
+  operationInProgress: (holder: string | null) =>
     new AppError(409, 'OPERATION_IN_PROGRESS', 'Another network operation is in progress. Please wait for it to finish.', {
-      operationId,
+      operationId: holder && /^[0-9a-f-]{36}$/i.test(holder) ? holder : null,
+      holder: holder && !/^[0-9a-f-]{36}$/i.test(holder) ? holder : undefined,
     }),
   rateLimited: (retryAfterSeconds: number) =>
     new AppError(429, 'RATE_LIMITED', `Too many attempts. Try again in ${retryAfterSeconds} seconds.`, { retryAfterSeconds }),

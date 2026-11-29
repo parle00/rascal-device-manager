@@ -1,3 +1,5 @@
+import type { Clock } from '../utils/clock';
+
 interface Bucket {
   failures: number[];
   lockedUntil: number;
@@ -13,11 +15,15 @@ export interface RateLimitOptions {
  * Brute-force protection for the login endpoint. Failures are tracked independently per
  * client IP and per username, so neither rotating usernames nor rotating IPs bypasses it.
  * State is in memory: a restart resets counters, which is acceptable for a single device.
+ * Timestamps are monotonic: an NTP jump back by weeks must not lock the admin out for weeks.
  */
 export class LoginRateLimiter {
   private readonly buckets = new Map<string, Bucket>();
 
-  constructor(private readonly options: RateLimitOptions) {}
+  constructor(
+    private readonly options: RateLimitOptions,
+    private readonly clock: Clock,
+  ) {}
 
   private keys(ip: string | null, username: string): string[] {
     return [`ip:${ip ?? 'unknown'}`, `user:${username.toLowerCase()}`];
@@ -25,7 +31,7 @@ export class LoginRateLimiter {
 
   /** Returns seconds until retry is allowed, or 0 if the attempt may proceed. */
   check(ip: string | null, username: string): number {
-    const now = Date.now();
+    const now = this.clock.monoNow();
     let wait = 0;
     for (const key of this.keys(ip, username)) {
       const bucket = this.buckets.get(key);
@@ -35,7 +41,7 @@ export class LoginRateLimiter {
   }
 
   recordFailure(ip: string | null, username: string): void {
-    const now = Date.now();
+    const now = this.clock.monoNow();
     for (const key of this.keys(ip, username)) {
       const bucket = this.buckets.get(key) ?? { failures: [], lockedUntil: 0 };
       bucket.failures = bucket.failures.filter((t) => now - t < this.options.windowMs);

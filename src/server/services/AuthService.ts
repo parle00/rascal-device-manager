@@ -6,6 +6,7 @@ import type { Session, User } from '../models';
 import type { SessionRepository } from '../repositories/SessionRepository';
 import type { UserRepository } from '../repositories/UserRepository';
 import { generatePassword, getDummyPasswordHash, hashPassword, randomToken, sha256, verifyPassword } from '../utils/crypto';
+import type { Clock } from '../utils/clock';
 import { Errors } from '../utils/errors';
 import type { Logger } from '../utils/logger';
 import { nowIso } from '../utils/time';
@@ -43,6 +44,7 @@ export class AuthService {
     private readonly limiter: LoginRateLimiter,
     private readonly audit: AuditService,
     private readonly logger: Logger,
+    private readonly clock: Clock,
   ) {}
 
   /**
@@ -88,7 +90,8 @@ export class AuthService {
 
   startCleanup(): void {
     const run = () => {
-      const removed = this.sessions.deleteExpired(new Date(Date.now() - this.config.security.sessionIdleMs).toISOString());
+      const { sessionTtlMs, sessionIdleMs } = this.config.security;
+      const removed = this.sessions.deleteExpired(this.clock.bootId(), this.clock.monoNow(), sessionTtlMs, sessionIdleMs);
       if (removed) this.logger.debug(`Removed ${removed} expired sessions`);
     };
     run();
@@ -119,15 +122,20 @@ export class AuthService {
     this.limiter.recordSuccess(ctx.ip, username);
     const token = randomToken(32);
     const now = nowIso();
+    const mono = Math.round(this.clock.monoNow());
     const session: Session = {
       id: sha256(token),
       userId: user.id,
       csrfToken: randomToken(24),
       createdAt: now,
       lastSeenAt: now,
-      expiresAt: new Date(Date.now() + this.config.security.sessionTtlMs).toISOString(),
+      // Display only; expiry is decided on the monotonic clock (see authenticate()).
+      expiresAt: new Date(this.clock.wallNow() + this.config.security.sessionTtlMs).toISOString(),
       ip: ctx.ip,
       userAgent: ctx.userAgent?.slice(0, 256) ?? null,
+      bootId: this.clock.bootId(),
+      createdMono: mono,
+      lastSeenMono: mono,
     };
     this.sessions.create(session);
     this.users.touchLogin(user.id);
@@ -137,22 +145,35 @@ export class AuthService {
     return { token, info: this.sessionInfo(this.users.findById(user.id)!, session) };
   }
 
-  /** Validates a raw session token from the cookie. Expired sessions are deleted. */
+  /**
+   * Validates a raw session token from the cookie. Expired sessions are deleted.
+   *
+   * Expiry uses the monotonic clock of the current boot, so NTP jumps (no RTC on the device)
+   * neither expire sessions early nor extend them. Sessions from an earlier boot are invalid.
+   */
   authenticate(token: string | undefined): AuthenticatedContext | null {
     if (!token || token.length > 128) return null;
     const session = this.sessions.findById(sha256(token));
     if (!session) return null;
-    const now = Date.now();
-    const idleExpired = Date.parse(session.lastSeenAt) + this.config.security.sessionIdleMs <= now;
-    if (Date.parse(session.expiresAt) <= now || idleExpired) {
+    const now = this.clock.monoNow();
+    const { sessionTtlMs, sessionIdleMs } = this.config.security;
+    const sameBoot = session.bootId !== null && session.bootId === this.clock.bootId();
+    const expired =
+      !sameBoot ||
+      session.createdMono === null ||
+      session.lastSeenMono === null ||
+      now - session.createdMono >= sessionTtlMs ||
+      now - session.lastSeenMono >= sessionIdleMs;
+    if (expired) {
       this.sessions.delete(session.id);
       return null;
     }
     const user = this.users.findById(session.userId);
     if (!user) return null;
-    if (now - Date.parse(session.lastSeenAt) > TOUCH_INTERVAL_MS) {
-      session.lastSeenAt = new Date(now).toISOString();
-      this.sessions.touch(session.id, session.lastSeenAt);
+    if (now - session.lastSeenMono! > TOUCH_INTERVAL_MS) {
+      session.lastSeenMono = Math.round(now);
+      session.lastSeenAt = nowIso();
+      this.sessions.touch(session.id, session.lastSeenMono, session.lastSeenAt);
     }
     return { user, session };
   }
@@ -184,7 +205,7 @@ export class AuthService {
     return {
       user: toUserDto(user),
       csrfToken: session.csrfToken,
-      expiresAt: session.expiresAt,
+      expiresAt: session.createdMono !== null ? this.clock.monoToIso(session.createdMono + this.config.security.sessionTtlMs) : session.expiresAt,
       idleTimeoutSeconds: Math.round(this.config.security.sessionIdleMs / 1000),
     };
   }

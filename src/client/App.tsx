@@ -13,12 +13,15 @@ import { NotFoundPage } from '@/features/NotFoundPage';
 const queryClient = new QueryClient({
   defaultOptions: {
     queries: {
+      // Always try: when the phone drops off the device's Wi-Fi the browser may report "offline".
+      // Paused queries would freeze the UI silently; failing requests let us show what is going on.
+      networkMode: 'always',
       staleTime: 2000,
       refetchOnWindowFocus: true,
       // Don't hammer the device on auth/validation errors; retry transient network failures.
       retry: (count, err) => (err instanceof ApiError && err.status >= 400 && err.status < 500 ? false : count < 2),
     },
-    mutations: { retry: false },
+    mutations: { retry: false, networkMode: 'always' },
   },
 });
 

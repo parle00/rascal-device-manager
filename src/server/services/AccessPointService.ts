@@ -26,7 +26,8 @@ import type { KeyedLock, TaskTracker } from '../utils/async';
 import type { EventBus } from '../utils/eventBus';
 import { Errors } from '../utils/errors';
 import type { Logger } from '../utils/logger';
-import { isoIn, isPast } from '../utils/time';
+import type { Clock } from '../utils/clock';
+import { isoIn } from '../utils/time';
 import { SYSTEM_ACTOR, type ActorContext, type AuditService } from './AuditService';
 import type { OperationService } from './OperationService';
 
@@ -85,6 +86,7 @@ export class AccessPointService {
     private readonly logger: Logger,
     private readonly tasks: TaskTracker,
     private readonly guard: INetworkGuard,
+    private readonly clock: Clock,
   ) {}
 
   async initialize(): Promise<void> {
@@ -92,11 +94,13 @@ export class AccessPointService {
     await this.recoverGuardTransaction();
     for (const op of this.operations.active('ap.config')) {
       if (op.status !== 'awaiting_confirmation') continue;
-      if (isPast(op.deadlineAt)) {
-        this.logger.warn('Pending AP change expired while the service was down; rolling back', { id: op.id });
+      // Monotonic + boot id: a reboot or an NTP jump can't stretch or skip the window.
+      const remaining = this.operations.remainingMs(op) ?? 0;
+      if (remaining <= 0) {
+        this.logger.warn('Pending AP change expired (or the device rebooted) while the service was down; rolling back', { id: op.id });
         await this.rollback(op.id, 'Confirmation window expired during restart', SYSTEM_ACTOR);
       } else if (this.lock.tryAcquire(NETWORK_LOCK, op.id)) {
-        this.scheduleConfirmTimeout(op.id, Date.parse(op.deadlineAt!) - Date.now());
+        this.scheduleConfirmTimeout(op.id, remaining);
       }
     }
     await this.ensureLocalAccess();
@@ -110,7 +114,7 @@ export class AccessPointService {
     const txn = await this.guard.pending().catch(() => null);
     if (!txn || txn.kind !== 'ap.config') return;
     const op = this.operations.get(txn.id);
-    if (op?.status === 'awaiting_confirmation' && !isPast(op.deadlineAt)) return;
+    if (!txn.fromPreviousBoot && op?.status === 'awaiting_confirmation' && (this.operations.remainingMs(op) ?? 0) > 0) return;
     this.logger.warn('Unfinished access point transaction found at startup; rolling back', { id: txn.id });
     const result = await this.guard.rollbackNow();
     this.audit.record(result.ok ? 'ap.config.recovered' : 'ap.config.recovery_failed', SYSTEM_ACTOR, null, { detail: result.detail });
@@ -119,7 +123,7 @@ export class AccessPointService {
         stage: result.ok ? 'rolled_back' : 'rollback_failed',
         message: result.ok ? 'Rolled back by the network guard after a restart' : `Recovery failed: ${result.detail}`,
         errorCode: result.ok ? 'ROLLED_BACK' : 'ROLLBACK_FAILED',
-        deadlineAt: null,
+        deadlineInMs: null,
       });
     }
   }
@@ -139,6 +143,8 @@ export class AccessPointService {
   async verifyLocalAccess(): Promise<ApHealthDto> {
     try {
       let health = await this.provider.getHealth();
+      // Only hard failures trigger recovery. A stale hostapd channel ("degraded") never restarts a
+      // working AP; the network guard syncs the configuration after a debounce period.
       if (!health.healthy) {
         this.logger.warn('Local access point unhealthy, recovering', { issues: health.issues });
         await this.provider.ensureUp();
@@ -149,6 +155,7 @@ export class AccessPointService {
     } catch (err) {
       this.logger.error('Failed to verify local access', { error: (err as Error).message });
       return {
+        state: 'unhealthy',
         healthy: false,
         serviceActive: false,
         broadcasting: false,
@@ -156,7 +163,9 @@ export class AccessPointService {
         dhcpActive: false,
         hostapdChannel: null,
         radioChannel: null,
+        configChannel: null,
         issues: [`Health check failed: ${(err as Error).message}`],
+        warnings: [],
         checkedAt: new Date().toISOString(),
       };
     }
@@ -190,7 +199,12 @@ export class AccessPointService {
   pendingChange(): PendingApChangeDto | null {
     const op = this.operations.active('ap.config').find((o) => o.status === 'awaiting_confirmation');
     if (!op || !op.deadlineAt) return null;
-    return { operationId: op.id, deadlineAt: op.deadlineAt, changedFields: (op.payload as ApOperationPayload).changedFields ?? [] };
+    return {
+      operationId: op.id,
+      deadlineAt: op.deadlineAt,
+      remainingSeconds: Math.ceil((this.operations.remainingMs(op) ?? 0) / 1000),
+      changedFields: (op.payload as ApOperationPayload).changedFields ?? [],
+    };
   }
 
   async getStatus(): Promise<AccessPointStatusDto> {
@@ -320,7 +334,7 @@ export class AccessPointService {
       await this.guard.begin({
         id: opId,
         kind: 'ap.config',
-        deadlineAt: isoIn(window + this.config.linux.guardMarginMs),
+        timeoutSeconds: Math.ceil((window + this.config.linux.guardMarginMs) / 1000),
         wifiBackupId: null,
         apBackupId: backup.id,
         previousChannel: radio.channel,
@@ -336,11 +350,10 @@ export class AccessPointService {
 
       this.bus.publish('ap.config.changed', { changedFields: changed });
       if (requiresConfirmation) {
-        const deadlineAt = isoIn(this.config.network.apConfirmTimeoutMs);
         this.operations.update(opId, {
           status: 'awaiting_confirmation',
           stage: 'awaiting_confirmation',
-          deadlineAt,
+          deadlineInMs: this.config.network.apConfirmTimeoutMs,
           message: 'Reconnect to the access point and confirm the change, otherwise it will be reverted automatically.',
         });
         this.scheduleConfirmTimeout(opId, this.config.network.apConfirmTimeoutMs);
@@ -369,7 +382,7 @@ export class AccessPointService {
     if (!pending) throw Errors.notFound('There is no pending access point change');
     if (this.confirmTimer) clearTimeout(this.confirmTimer);
     await this.guard.end(pending.operationId);
-    this.operations.finish(pending.operationId, 'succeeded', { stage: 'confirmed', message: 'Change confirmed', deadlineAt: null });
+    this.operations.finish(pending.operationId, 'succeeded', { stage: 'confirmed', message: 'Change confirmed', deadlineInMs: null });
     this.audit.record('ap.config.confirmed', actor, null, { changedFields: pending.changedFields });
     this.lock.release(NETWORK_LOCK, pending.operationId);
   }
@@ -403,12 +416,12 @@ export class AccessPointService {
       if (restoreError || !health.healthy) {
         const why = [restoreError, ...health.issues].filter(Boolean).join('; ');
         this.logger.error('AP rollback could not be verified', { why });
-        this.operations.finish(opId, 'failed', { stage: 'rollback_failed', message: `Rollback could not be verified: ${why}. The network guard will retry.`, errorCode: 'ROLLBACK_FAILED', deadlineAt: null });
+        this.operations.finish(opId, 'failed', { stage: 'rollback_failed', message: `Rollback could not be verified: ${why}. The network guard will retry.`, errorCode: 'ROLLBACK_FAILED', deadlineInMs: null });
         this.audit.record('ap.config.rollback_failed', actor, null, { reason, why });
         return; // guard transaction intentionally kept: the guard timer retries
       }
       await this.guard.end(opId);
-      this.operations.finish(opId, 'rolled_back', { stage: 'rolled_back', message: reason, errorCode: 'ROLLED_BACK', deadlineAt: null });
+      this.operations.finish(opId, 'rolled_back', { stage: 'rolled_back', message: reason, errorCode: 'ROLLED_BACK', deadlineInMs: null });
       this.audit.record('ap.config.rolled_back', actor, null, { reason });
     } finally {
       this.lock.release(NETWORK_LOCK, opId);

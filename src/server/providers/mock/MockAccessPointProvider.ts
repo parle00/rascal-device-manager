@@ -48,21 +48,43 @@ export class MockAccessPointProvider implements IAccessPointProvider {
     const serviceActive = ap.state === 'active' || ap.state === 'restarting';
     const broadcasting = ap.state === 'active';
     const issues: string[] = [];
+    const warnings: string[] = [];
     if (!serviceActive) issues.push('AP service is not active');
     if (!broadcasting) issues.push('hostapd is not broadcasting');
     if (!ap.ipAssigned) issues.push(`${this.interfaceName} has no ${ap.config.ipAddress} address`);
     if (!ap.dhcpActive) issues.push('DHCP service is not active');
+    if (broadcasting && ap.hostapdConfChannel !== ap.runtimeChannel) {
+      warnings.push(`hostapd configuration says channel ${ap.hostapdConfChannel}, radio is on channel ${ap.runtimeChannel}`);
+    }
+    if (broadcasting && ap.hostapdChannel !== ap.runtimeChannel) {
+      warnings.push(`hostapd reports channel ${ap.hostapdChannel} (stale until the next AP start), radio is on channel ${ap.runtimeChannel}`);
+    }
+    const healthy = issues.length === 0;
+    const drift = broadcasting && ap.hostapdConfChannel !== ap.runtimeChannel;
     return {
-      healthy: issues.length === 0,
+      state: ap.state === 'restarting' ? 'recovering' : !healthy ? 'unhealthy' : drift ? 'degraded' : 'healthy',
+      healthy,
       serviceActive,
       broadcasting,
       ipAssigned: ap.ipAssigned,
       dhcpActive: ap.dhcpActive,
-      hostapdChannel: broadcasting ? ap.runtimeChannel : null,
+      hostapdChannel: broadcasting ? ap.hostapdChannel : null,
       radioChannel: broadcasting ? ap.runtimeChannel : null,
+      configChannel: ap.hostapdConfChannel,
       issues,
+      warnings,
       checkedAt: nowIso(),
     };
+  }
+
+  /** Guard drift sync: write the physical channel into hostapd-ap0.conf without restarting. */
+  async syncChannelConfig(): Promise<boolean> {
+    const ap = this.env.ap;
+    if (ap.state !== 'active' || ap.hostapdConfChannel === ap.runtimeChannel) return false;
+    this.env.log('rascal-network-guard', 'info', `hostapd-ap0.conf channel ${ap.hostapdConfChannel} → ${ap.runtimeChannel} (physical channel, no restart)`);
+    ap.hostapdConfChannel = ap.runtimeChannel;
+    this.env.mark(`ap:sync:${ap.runtimeChannel}`);
+    return true;
   }
 
   async getClients(): Promise<ConnectedClientDto[]> {
@@ -111,8 +133,14 @@ export class MockAccessPointProvider implements IAccessPointProvider {
   }
 
   async setChannel(channel: number, band: ApBand, options: SetChannelOptions): Promise<void> {
+    const ap = this.env.ap;
+    // Same channel and band already on the radio: nothing to do (no AP outage).
+    if (ap.state === 'active' && ap.runtimeChannel === channel && ap.runtimeBand === band && ap.ipAssigned && ap.dhcpActive) {
+      ap.hostapdConfChannel = channel;
+      return;
+    }
     if (options.override) {
-      this.env.ap.channelOverride = { channel, band, expiresAt: Date.now() + (options.ttlSeconds ?? 600) * 1000 };
+      this.env.ap.channelOverride = { channel, band, expiresMono: this.env.clock.monoNow() + (options.ttlSeconds ?? 600) * 1000 };
     }
     this.env.mark(`ap:set-channel:${channel}`);
     await this.env.restartAp(`Moving to channel ${channel} (${band})`, this.interfaceName);

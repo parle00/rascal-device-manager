@@ -30,6 +30,8 @@ export interface WifiLinkInfo {
    * new network handed out a lease.
    */
   addressAcquiredAt: string | null;
+  /** Same instant on the monotonic clock (ms since boot) — used for all comparisons. */
+  addressAcquiredMono: number | null;
 }
 
 /**
@@ -51,8 +53,28 @@ export interface WifiConnectParams {
   hidden: boolean;
   credential: WifiCredential;
   priority: number;
+  /** Independent phase budgets; the overall limit is enforced by `signal`. */
+  budgets: PhaseBudgets;
   signal: AbortSignal;
 }
+
+export interface PhaseBudgets {
+  associationMs: number;
+  authenticationMs: number;
+  dhcpMs: number;
+}
+
+/** Where a connection attempt spent its time (logged; never contains secrets). */
+export interface ConnectTimings {
+  associationMs: number | null;
+  authenticationMs: number | null;
+  dhcpMs: number | null;
+  handshakeAttempts: number;
+  scanCycles: number;
+  states: string[];
+}
+
+export type ConnectPhase = 'association' | 'authentication' | 'dhcp';
 
 export type WifiConnectProgressStage = 'connecting' | 'authenticating' | 'obtaining_ip';
 
@@ -63,11 +85,13 @@ export interface WifiConnectSession {
 }
 
 export type ProviderConnectOutcome =
-  | { ok: true; link: WifiLinkInfo; session: WifiConnectSession }
+  | { ok: true; link: WifiLinkInfo; session: WifiConnectSession; timings?: ConnectTimings }
   | {
       ok: false;
       reason: 'incorrect_password' | 'network_unavailable' | 'connection_failed' | 'timeout';
       message: string;
+      phase?: ConnectPhase;
+      timings?: ConnectTimings;
     };
 
 /** Station-side configuration of one known network (never contains credentials). */

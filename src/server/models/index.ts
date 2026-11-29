@@ -20,6 +20,11 @@ export interface Session {
   expiresAt: string;
   ip: string | null;
   userAgent: string | null;
+  /** Boot the session was created in; sessions of an earlier boot are invalid. */
+  bootId: string | null;
+  /** Monotonic ms since boot — authoritative for absolute and idle expiry. */
+  createdMono: number | null;
+  lastSeenMono: number | null;
 }
 
 export type SecretType = 'psk-hex' | 'passphrase';

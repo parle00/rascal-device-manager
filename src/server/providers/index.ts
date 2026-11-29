@@ -1,5 +1,6 @@
 import type { AppConfig } from '../config/env';
 import type { SettingsRepository } from '../repositories/SettingsRepository';
+import type { Clock } from '../utils/clock';
 import type { Logger } from '../utils/logger';
 import type { DeviceProviders } from './interfaces';
 import { MockAccessPointProvider } from './mock/MockAccessPointProvider';
@@ -15,7 +16,7 @@ export type { DeviceProviders } from './interfaces';
  * Linux providers are loaded lazily so that mock mode never even imports the
  * command-execution code paths.
  */
-export async function createProviders(config: AppConfig, settings: SettingsRepository, logger: Logger): Promise<DeviceProviders> {
+export async function createProviders(config: AppConfig, settings: SettingsRepository, logger: Logger, clock: Clock): Promise<DeviceProviders> {
   if (config.deviceMode === 'linux') {
     const [{ CommandRunner }, { LinuxWifiProvider }, { LinuxAccessPointProvider }, { LinuxSystemProvider }, { LinuxNetworkGuard }] = await Promise.all([
       import('../utils/commandRunner'),
@@ -31,14 +32,14 @@ export async function createProviders(config: AppConfig, settings: SettingsRepos
         : 'DEVICE_MODE=linux in read-only mode (LINUX_ALLOW_SYSTEM_CHANGES=false)',
     );
     return {
-      wifi: new LinuxWifiProvider(runner, config, logger.child('wifi')),
+      wifi: new LinuxWifiProvider(runner, config, logger.child('wifi'), { clock }),
       accessPoint: new LinuxAccessPointProvider(runner, config, logger.child('ap')),
       system: new LinuxSystemProvider(runner, config, logger.child('system')),
       guard: new LinuxNetworkGuard(runner, config, logger.child('guard')),
     };
   }
 
-  const env = new MockEnvironment(config.mock.speed, settings);
+  const env = new MockEnvironment(config.mock.speed, settings, clock);
   logger.info('DEVICE_MODE=mock — all device operations are simulated');
   const wifi = new MockWifiProvider(env, config.network.wifiInterface);
   const accessPoint = new MockAccessPointProvider(env, config.network.apInterface);

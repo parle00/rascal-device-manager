@@ -5,7 +5,7 @@ import { useConnectionLost } from '@/hooks/useConnectionLost';
 import { useApStatus, useConfirmAp, useRevertAp } from '@/hooks/queries';
 import { useNow } from '@/hooks/useNow';
 import { errorMessage } from '@/lib/api';
-import { secondsUntil } from '@/lib/format';
+import { secondsLeft } from '@/lib/operationTracking';
 import { Alert, Button, useToast } from '@/components/ui';
 
 export function ConnectionLostBanner() {
@@ -27,14 +27,15 @@ export function ConnectionLostBanner() {
 
 /** Shown on every page while an AP change awaits confirmation (auto-rollback countdown). */
 export function PendingApChangeBanner() {
-  const { data } = useApStatus(5000);
+  const { data, dataUpdatedAt } = useApStatus(5000);
   const confirm = useConfirmAp();
   const revert = useRevertAp();
   const toast = useToast();
   const now = useNow();
   const pending = data?.pendingChange;
   if (!pending) return null;
-  const left = secondsUntil(pending.deadlineAt, now);
+  // Server-computed (monotonic) remaining time: the device has no RTC, its wall clock may differ from ours.
+  const left = secondsLeft(pending.remainingSeconds, dataUpdatedAt, now);
   const mm = Math.floor(left / 60);
   const ss = String(left % 60).padStart(2, '0');
 

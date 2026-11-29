@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { CommandError, CommandRunner } from '../../src/server/utils/commandRunner';
 import { deriveWpaPsk, hashPassword, verifyPassword } from '../../src/server/utils/crypto';
 import { LoginRateLimiter } from '../../src/server/services/LoginRateLimiter';
+import { Clock } from '../../src/server/utils/clock';
 import { createLogger } from '../../src/server/utils/logger';
 import { validateApConfig } from '../../src/server/services/AccessPointService';
 import { computeApImpact } from '../../src/server/services/WifiService';
@@ -47,7 +48,7 @@ describe('crypto', () => {
 
 describe('LoginRateLimiter', () => {
   it('locks a username after N failures and unlocks on success', () => {
-    const l = new LoginRateLimiter({ maxAttempts: 3, windowMs: 60_000, lockoutMs: 60_000 });
+    const l = new LoginRateLimiter({ maxAttempts: 3, windowMs: 60_000, lockoutMs: 60_000 }, new Clock());
     for (let i = 0; i < 3; i++) l.recordFailure('1.1.1.1', 'admin');
     expect(l.check('2.2.2.2', 'admin')).toBeGreaterThan(0);
     expect(l.check('2.2.2.2', 'other')).toBe(0);

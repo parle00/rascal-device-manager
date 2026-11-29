@@ -92,7 +92,11 @@ Provider yaşam döngüsü: `snapshot → suspend → connect (geçici kayıt) �
 
 **Bağımsız guard (`INetworkGuard`):** Her ağ işlemi başlamadan önce Node.js dışındaki root'a ait bir dosyaya transaction yazılır (`/var/lib/rascal-helper/transaction`: tür, son tarih, Wi-Fi/AP yedek ID'leri, önceki kanal). Başarılı commit veya doğrulanmış rollback transaction'ı kapatır. `rascal-network-guard.timer` her 30 saniyede süresi geçmiş transaction'ı geri alır; panel açılışta açık transaction bulursa aynı geri almayı hemen çalıştırır. Mock Mode'da `MockNetworkGuard` aynı davranışı simüle eder.
 
-**AP sağlığı:** `getHealth()` servis + yayın + AP adresi + DHCP + `iw` ile fiziksel kanalı birlikte döndürür; durum `active | degraded | restarting | inactive | error`.
+**Süre bütçeleri ve saat:** `config.network.budgets` her aşamaya (AP kanal değişimi, association, kimlik doğrulama, DHCP, İnternet, rollback) ayrı bir süre ve tüm bağlantıya bir üst sınır verir. Aşamalar provider içinde (`PhaseBudgets`) ölçülür; üst sınır `AbortController` ile uygulanır; guard süresi = toplam + rollback + marj. Tüm ölçümler `utils/clock.ts` üzerinden monotonic saatle yapılır (`monoNow()` = boot'tan beri ms, `bootId()`); `Date.now()` yalnızca görüntüleme/log içindir. Mock Mode'da bütçeler `MOCK_SPEED` ile ölçeklenir, böylece simülasyon gerçek oranları korur.
+
+**Frontend işlem takibi:** `features/operations/OperationTracker.tsx` takip edilen operation ID'yi `localStorage`'a yazar, backend'den durumunu sorgular (backend tek doğruluk kaynağı), cihaza erişilemediğinde "reconnecting" / 5 dk sonra "stalled" gösterir, sayfa yenilenince işlemi geri yükler, 409'da mevcut işlemi takip eder ve aktif işlem varken yeni ağ işlemlerini engeller. Saf mantık `lib/operationTracking.ts` içindedir (birim testli).
+
+**AP sağlığı:** `getHealth()` servis + yayın + AP adresi + DHCP + `iw` ile fiziksel kanalı birlikte döndürür. `state`: `healthy | degraded | recovering | unhealthy`; `issues` (yerel erişimi bozan sorunlar, kurtarma tetikler) ve `warnings` (ör. hostapd'nin eski kanal göstermesi — asla restart tetiklemez) ayrıdır.
 
 * Ağ değiştiren işlemler `KeyedLock('network')` ile seri hale getirilir (`409 OPERATION_IN_PROGRESS`).
 * Arka plan görevleri `TaskTracker` ile izlenir; kapanışta veritabanı kapatılmadan önce beklenir.

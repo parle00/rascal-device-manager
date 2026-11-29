@@ -15,6 +15,7 @@ const op = (status: OperationDto['status'], stage: string, stages: string[]): Op
   history: stages.map((s) => ({ stage: s, at: '2026-01-01T00:00:00Z' })),
   result: null,
   deadlineAt: null,
+  remainingSeconds: null,
   createdAt: '',
   updatedAt: '',
   finishedAt: null,

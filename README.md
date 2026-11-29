@@ -15,7 +15,10 @@ Cihaz kendi Wi-Fi ağını (`Rascal-Device`) yayınlar. Kullanıcı bu ağa bağ
 - **Wi-Fi yönetimi:** tarama, arama, sinyale/isme göre sıralama, SSID/BSSID/sinyal/kanal/bant/güvenlik bilgisi, şifreli ve gizli ağlara bağlanma, bağlantıyı kesme, bağlantı detayları, adım adım bağlantı ilerlemesi (Connecting → Authenticating → Obtaining IP Address → Internet Available / Connected Without Internet / Incorrect Password / Network Unavailable / Connection Failed).
 - **Tek radyo farkındalığı:** AP + STA aynı kanalı paylaştığı için her ağda "kanal değişimi / bant değişimi / desteklenmiyor" uyarısı. Kanal değişiminde sıra: yedekle → wlan0'ı kontrollü kes → AP'yi taşı → AP/IP/DHCP doğrula → bağlan → SSID/BSSID/yeni DHCP adresi/gerçek kanal doğrula → İnternet → kalıcı kaydet.
 - **Doğrulanmış rollback:** başarısız bağlantıda önceki ağ yapılandırması (öncelikler, etkin/pasif durumları dahil) ve AP kanalı geri yüklenir; AP IP, DHCP ve önceki bağlantı doğrulanır. Doğrulanamayan rollback asla başarılı raporlanmaz.
-- **Bağımsız ağ koruyucusu:** root systemd timer'ı (`rascal-network-guard`) panel çökse bile yarım kalan ağ işlemini geri alır ve yerel AP'yi ayakta tutar.
+- **Bağımsız ağ koruyucusu:** root systemd timer'ı (`rascal-network-guard`) panel çökse bile yarım kalan ağ işlemini geri alır ve yerel AP'yi ayakta tutar. Sağlık durumları: healthy / degraded / recovering / unhealthy. hostapd'nin eski kanal göstermesi AP'yi yeniden başlatmaz; fiziksel kanal (`iw`) esas alınır.
+- **Aşama bazlı süre bütçeleri:** AP kanal değişimi, association, kimlik doğrulama, DHCP, İnternet kontrolü ve rollback için ayrı, ayarlanabilir süreler + tüm işlem için üst sınır. Aşama süreleri şifresiz loglanır.
+- **RTC'siz saat güvenliği:** tüm süre ve deadline hesapları monotonic saat (+ boot ID) ile yapılır; NTP sıçramaları zaman aşımlarını, guard'ı, oturumları ve giriş kilidini bozmaz.
+- **Kopmaya dayanıklı arayüz:** AP kanal değiştirip telefon ağdan düşse, sayfa yenilense veya 409 alınsa bile devam eden işlem takip edilir; sonsuz spinner yoktur.
 - **Kayıtlı ağlar:** öncelik sıralama, otomatik bağlanma, son bağlantı tarihi, bağlan, unut. Şifreler API'den asla dönmez.
 - **Access Point:** SSID, şifre, güvenlik, kanal/bant, IP, alt ağ maskesi, DHCP aralığı. Bağlantıyı kesebilecek değişiklikler için **onay penceresi + otomatik geri alma**.
 - **Bağlı cihazlar:** IP, MAC, hostname, bağlantı süresi, son görülme, sinyal (bilinmeyen değerler uydurulmaz, "—" gösterilir).
@@ -56,6 +59,7 @@ Wi-Fi ekranının altındaki "Mock Mode test scenarios" panelinde de listelenir.
 | Neighbor-Network | bilinmiyor | Incorrect Password |
 | Rascal-Hidden (gizli) | `hidden-pass` | "Hidden network" ile bağlanılır |
 | Radar-Zone-5G / Corporate-WLAN | — | Desteklenmiyor (DFS kanalı / Enterprise) |
+| Slow-Auth-AP | `slow-auth-1` | El sıkışma 43 sn, DHCP 20 sn → bağımsız bütçelerle başarılı (gerçek cihaz senaryosu) |
 | Rollback-Fail-Test | herhangi | Incorrect Password + rollback doğrulanamaz (ROLLBACK_FAILED); bağımsız guard sonra tamamlar |
 | Herhangi bir ağ | `wrongpassword` | Her zaman Incorrect Password |
 
@@ -80,7 +84,7 @@ Diğer simülasyonlar: AP değişikliği onaylanmazsa geri alınır; yeniden ba�
 npm test
 ```
 
-10 test dosyası, 109 test. Hiçbiri süreç başlatmaz veya cihaza erişmez:
+12 test dosyası, 138 test. Hiçbiri süreç başlatmaz veya cihaza erişmez:
 
 - `auth.test.ts` — giriş/çıkış, cookie bayrakları, CSRF, cross-origin reddi, rate limit, parola değiştirme ve oturum iptali, boşta kalma süresi, production'da zorunlu parola değişimi ve rastgele ilk şifre
 - `wifi.test.ts` — tarama, başarılı bağlantı ve AP kanal takibi, yanlış şifre + rollback, İnternet'siz bağlantı, ağ bulunamadı, DHCP hatası, gizli ağ, desteklenmeyen ağlar, işlem kilidi, şifrelerin yanıtlarda bulunmaması, kayıtlı ağ öncelik/otomatik bağlanma/unutma, açılışta otomatik bağlanma
@@ -88,6 +92,8 @@ npm test
 - `system.test.ts` — bilgi/kaynak/servis/log, güç işlemleri (simüle), standart hata zarfı, güvenlik başlıkları, istemci allowlist'i
 - `connectFlow.test.ts` — kanal değiştirme sırası, normal açılış vs. açık kanal isteği, yanlış şifrede eski kayıtlı ağın korunması, öncelik/etkin durumlarının korunması, DHCP hatası, AP sağlıksızken iptal, rollback başarısızlığı + bağımsız guard, çökme sonrası kurtarma, eş zamanlılık, loglarda şifre olmaması, eski (stale) IP reddi
 - `linuxProviders.test.ts` — `LinuxWifiProvider`/`LinuxAccessPointProvider` simüle edilmiş wpa_supplicant/hostapd ile: kimlik doğrulamadan önce kayıt silinmemesi, commit sırası, backup'tan geri yükleme, flush başarısızken eski IP'nin reddedilmesi, `iw` gerçek kanalı, IP/DHCP eksikken "degraded"
+- `v111.test.ts` — 43 sn el sıkışma sonrası başarılı DHCP, DHCP/kimlik doğrulama bütçeleri, toplam üst sınır, aynı kanalda AP restart yapılmaması, NTP ileri/geri saat sıçramaları (guard, oturum, giriş kilidi, AP onay sayacı), reboot sonrası eski transaction ve oturumlar, hostapd/fiziksel kanal uyumsuzluğu + debounce'lu senkronizasyon, otomatik STA yeniden bağlanması, restart döngüsü engeli, guard–panel kilidi, doğrulanamayan rollback + manuel kurtarma, 409'da operation ID
+- `client/operationTracking.test.ts` — API bağlantısının geçici kesilmesi, sayfa yenilendiğinde işlem kurtarma, 409 sonrası mevcut işlemin takibi, takılma (stall) eşiği, saat farkına dayanıklı geri sayım
 - `parsers.test.ts` — Linux araç çıktısı ayrıştırıcıları (wpa_cli, iw link/info, dnsmasq, hostapd, /proc, systemctl, journalctl, guard transaction)
 - `security.test.ts` — CommandRunner argüman güvenliği (süreç başlatmadan), scrypt, WPA PSK test vektörü, rate limiter, kanal etkisi kuralları
 - `client/*.test.ts` — paylaşılan ağ yardımcıları, bağlantı adımı hesaplama, form doğrulama, formatlama
@@ -125,6 +131,7 @@ Tüm yanıtlar `{ success, data }` veya `{ success: false, error: { code, messag
 | POST | `/api/wifi/scan` | Tarama başlat → operation |
 | POST | `/api/wifi/connect` | Bağlan → operation |
 | POST | `/api/wifi/disconnect` | Bağlantıyı kes → operation |
+| POST | `/api/wifi/recover` | Doğrulanamamış rollback sonrası bağımsız guard geri almasını şimdi çalıştır |
 | GET | `/api/wifi/saved` | Kayıtlı ağlar |
 | PATCH | `/api/wifi/saved/:id` | `{ autoConnect?, priority? }` |
 | DELETE | `/api/wifi/saved/:id` | Ağı unut |
@@ -153,7 +160,7 @@ Tüm yanıtlar `{ success, data }` veya `{ success: false, error: { code, messag
 npm ci
 npm test
 npm run build
-npm run package        # → release/rascal-device-manager-1.1.0.tar.gz
+npm run package        # → release/rascal-device-manager-1.1.1.tar.gz
 ```
 
 Cihazda derleme yapmak isterseniz `install.sh --build` kullanılabilir (Pi Zero 2 W'da önerilmez).
@@ -161,8 +168,8 @@ Cihazda derleme yapmak isterseniz `install.sh --build` kullanılabilir (Pi Zero 
 ### 2. Kurulum (Raspberry Pi üzerinde)
 
 ```bash
-tar xzf rascal-device-manager-1.1.0.tar.gz
-cd rascal-device-manager-1.1.0
+tar xzf rascal-device-manager-1.1.1.tar.gz
+cd rascal-device-manager-1.1.1
 sudo ./scripts/install.sh               # Linux Mode, sistem değişiklikleri KAPALI
 # sudo ./scripts/install.sh --mock      # cihazda yalnızca arayüzü denemek için
 # sudo ./scripts/install.sh --no-start  # servisi başlatmadan
@@ -203,10 +210,10 @@ sudo systemctl restart rascal-device-manager
 
 ### 5. Güncelleme ve kaldırma
 
-> **1.0.0 kurulu cihazlar:** adım adım geçiş için [deploy/MIGRATION-1.1.md](deploy/MIGRATION-1.1.md).
+> **1.1.0 kurulu cihazlar:** [deploy/MIGRATION-1.1.1.md](deploy/MIGRATION-1.1.1.md) (sıfırdan kurulum gerekmez). **1.0.0:** önce [deploy/MIGRATION-1.1.md](deploy/MIGRATION-1.1.md).
 
 ```bash
-sudo ./scripts/update.sh       # yeni paket dizininden; sağlık kontrolü başarısızsa otomatik geri döner
+sudo ./scripts/update.sh       # yeni paket dizininden; herhangi bir adım veya sağlık kontrolü başarısızsa uygulama + helper + kütüphane + guard + unit'ler + sudoers birlikte geri yüklenir
 sudo ./scripts/uninstall.sh    # uygulamayı kaldırır, yapılandırma ve veriyi korur
 sudo ./scripts/uninstall.sh --purge   # panel yapılandırması, veri ve kullanıcıyı da siler (ağ dosyaları korunur)
 ```

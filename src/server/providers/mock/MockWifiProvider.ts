@@ -4,6 +4,8 @@ import { deriveWpaPsk } from '../../utils/crypto';
 import { nowIso } from '../../utils/time';
 import type {
   CommitOptions,
+  ConnectPhase,
+  ConnectTimings,
   IWifiProvider,
   ProviderConnectOutcome,
   WifiConnectParams,
@@ -78,6 +80,7 @@ export class MockWifiProvider implements IWifiProvider {
       linkSpeedMbps: null,
       connectedSince: null,
       addressAcquiredAt: st.ipAddress ? st.addressAcquiredAt : null,
+      addressAcquiredMono: st.ipAddress ? st.addressAcquiredMono : null,
     };
     if (!net) return base;
     return {
@@ -121,6 +124,7 @@ export class MockWifiProvider implements IWifiProvider {
     // ip -4 addr flush dev wlan0: a stale address must never look like a new lease.
     st.ipAddress = null;
     st.addressAcquiredAt = null;
+    st.addressAcquiredMono = null;
     this.env.mark('wifi:suspend');
   }
 
@@ -144,8 +148,33 @@ export class MockWifiProvider implements IWifiProvider {
     return secret === net.password || secret === (await this.expectedPsk(net));
   }
 
+  /**
+   * Waits for a simulated phase. If the phase takes longer than its budget, waits for the budget
+   * and reports a phase timeout — the same semantics as LinuxWifiProvider.
+   */
+  private async phase(durationMs: number, budgetMs: number, signal: AbortSignal): Promise<boolean> {
+    const scaled = Math.max(1, Math.round(durationMs / this.env.speed));
+    if (scaled > budgetMs) {
+      await this.env.delay(budgetMs * this.env.speed, signal);
+      return false;
+    }
+    await this.env.delay(durationMs, signal);
+    return true;
+  }
+
+  private timeout(phase: ConnectPhase, budgetMs: number, timings: ConnectTimings): ProviderConnectOutcome {
+    const secs = Math.round((budgetMs * this.env.speed) / 1000);
+    const what = phase === 'association' ? 'Association' : phase === 'authentication' ? 'Authentication' : 'DHCP';
+    if (phase === 'dhcp') {
+      return { ok: false, reason: 'connection_failed', phase, timings, message: `Connected to the access point but no IP address was assigned within the ${secs} s DHCP budget.` };
+    }
+    return { ok: false, reason: 'timeout', phase, timings, message: `${what} did not complete within its ${secs} s budget.` };
+  }
+
   async connect(params: WifiConnectParams, onProgress: (stage: WifiConnectProgressStage, message?: string) => void): Promise<ProviderConnectOutcome> {
-    const { signal } = params;
+    const { signal, budgets } = params;
+    const timings: ConnectTimings = { associationMs: null, authenticationMs: null, dhcpMs: null, handshakeAttempts: 0, scanCycles: 1, states: [] };
+    const sim = (ms: number) => Math.round(ms);
     const st = this.env.station;
     const cred = params.credential;
 
@@ -172,7 +201,8 @@ export class MockWifiProvider implements IWifiProvider {
     onProgress('connecting', `Associating with ${params.ssid}`);
     this.env.mark(`wifi:connect:${params.ssid}`);
     st.wpaState = 'ASSOCIATING';
-    await this.env.delay(1400, signal);
+    if (!(await this.phase(1400, budgets.associationMs, signal))) return this.timeout('association', budgets.associationMs, timings);
+    timings.associationMs = sim(1400);
 
     const net = this.findNetwork(params.ssid, params.hidden);
     if (!net || net.behavior === 'unreachable') {
@@ -185,7 +215,13 @@ export class MockWifiProvider implements IWifiProvider {
     if (net.security !== 'open') {
       onProgress('authenticating', 'Performing WPA handshake');
       st.wpaState = '4WAY_HANDSHAKE';
-      await this.env.delay(1600, signal);
+      timings.handshakeAttempts = 1;
+      const authMs = net.authDelayMs ?? 1600;
+      if (!(await this.phase(authMs, budgets.authenticationMs, signal))) {
+        st.wpaState = 'DISCONNECTED';
+        return this.timeout('authentication', budgets.authenticationMs, timings);
+      }
+      timings.authenticationMs = sim(authMs);
       const hint = cred.kind === 'psk' ? cred.passphrase : undefined;
       if (net.behavior === 'rollback_fault') this.env.faults.failRestores = 2;
       if (!(await this.secretMatches(net, entry.secret, hint))) {
@@ -200,7 +236,9 @@ export class MockWifiProvider implements IWifiProvider {
     st.wpaState = 'COMPLETED';
     this.env.log('wpa_supplicant', 'info', `${this.interfaceName}: CTRL-EVENT-CONNECTED - Connection to ${net.bssid} completed`);
     onProgress('obtaining_ip', 'Requesting an IP address via DHCP');
-    await this.env.delay(1800, signal);
+    const dhcpMs = net.dhcpDelayMs ?? 1800;
+    if (!(await this.phase(dhcpMs, budgets.dhcpMs, signal))) return this.timeout('dhcp', budgets.dhcpMs, timings);
+    timings.dhcpMs = sim(dhcpMs);
 
     if (net.behavior === 'dhcp_failure') {
       await this.env.delay(2000, signal);
@@ -210,8 +248,9 @@ export class MockWifiProvider implements IWifiProvider {
 
     st.ipAddress = `${net.subnet}.${100 + Math.floor(Math.random() * 100)}`;
     st.addressAcquiredAt = nowIso();
+    st.addressAcquiredMono = this.env.clock.monoNow();
     this.env.log('systemd-networkd', 'info', `${this.interfaceName}: DHCPv4 address ${st.ipAddress}/24, gateway ${net.subnet}.1`);
-    return { ok: true, link: await this.getLink(), session: { ssid: net.ssid, networkRef: `mock:${net.ssid}` } };
+    return { ok: true, link: await this.getLink(), session: { ssid: net.ssid, networkRef: `mock:${net.ssid}` }, timings };
   }
 
   async commit(session: WifiConnectSession, options: CommitOptions, snapshot: WifiSnapshot): Promise<{ providerRef: string | null }> {
@@ -240,6 +279,7 @@ export class MockWifiProvider implements IWifiProvider {
     st.connectedSince = null;
     st.ipAddress = null;
     st.addressAcquiredAt = null;
+    st.addressAcquiredMono = null;
     st.wpaState = 'DISCONNECTED';
     st.suspended = true;
     this.env.mark('wifi:abort');
@@ -265,6 +305,7 @@ export class MockWifiProvider implements IWifiProvider {
       st.connectedSince = nowIso();
       st.ipAddress = `${net.subnet}.${100 + Math.floor(Math.random() * 100)}`;
       st.addressAcquiredAt = nowIso();
+      st.addressAcquiredMono = this.env.clock.monoNow();
       st.wpaState = 'COMPLETED';
       st.suspended = false;
       this.env.log('wpa_supplicant', 'info', `${this.interfaceName}: restored previous network "${net.ssid}"`);

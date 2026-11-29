@@ -91,6 +91,17 @@ export const MIGRATIONS: Migration[] = [
       CREATE INDEX idx_audit_at ON audit_log(at);
     `,
   },
+  {
+    version: 2,
+    name: 'boot-bound monotonic session timing',
+    // Sessions created before this migration have no boot id and are invalidated once
+    // (users sign in again after the update).
+    up: `
+      ALTER TABLE sessions ADD COLUMN boot_id TEXT;
+      ALTER TABLE sessions ADD COLUMN created_mono INTEGER;
+      ALTER TABLE sessions ADD COLUMN last_seen_mono INTEGER;
+    `,
+  },
 ];
 
 export function runMigrations(db: Database.Database, logger: Logger): void {

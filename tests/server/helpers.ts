@@ -76,7 +76,7 @@ export async function scanAndWait(li: LoggedIn): Promise<void> {
   await waitForOperation(li, res.body.data.operationId);
 }
 
-export async function connectAndWait(li: LoggedIn, body: Record<string, unknown>): Promise<OperationDto> {
+export async function connectAndWait(li: LoggedIn, body: Record<string, unknown>, timeoutMs = 10_000): Promise<OperationDto> {
   const res = await li.agent.post('/api/wifi/connect').set('x-csrf-token', li.csrf).send(body).expect(202);
-  return waitForOperation(li, res.body.data.operationId);
+  return waitForOperation(li, res.body.data.operationId, timeoutMs);
 }

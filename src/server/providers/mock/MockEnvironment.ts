@@ -3,6 +3,7 @@ import { channelToFrequency } from '@shared/network';
 import type { ApConfig } from '../../models';
 import type { SettingsRepository } from '../../repositories/SettingsRepository';
 import { sleep } from '../../utils/async';
+import type { Clock } from '../../utils/clock';
 import type { GuardTransaction } from '../interfaces';
 
 /**
@@ -29,6 +30,10 @@ export interface MockNetworkDef {
   behavior: MockBehavior;
   /** /24 prefix handed out by the simulated router, e.g. "192.168.0". */
   subnet: string;
+  /** Simulated (unscaled) duration of the WPA handshake, default 1600 ms. */
+  authDelayMs?: number;
+  /** Simulated (unscaled) DHCP duration, default 1800 ms. */
+  dhcpDelayMs?: number;
 }
 
 /**
@@ -47,6 +52,8 @@ export const MOCK_NETWORKS: MockNetworkDef[] = [
   { ssid: 'Radar-Zone-5G', bssid: '34:97:f6:de:ad:09', channel: 100, band: '5GHz', baseSignal: -74, security: 'wpa2-psk', password: 'radar-zone', behavior: 'normal', subnet: '192.168.10' },
   { ssid: 'FarAway-AP', bssid: 'c0:25:e9:fa:12:0a', channel: 13, band: '2.4GHz', baseSignal: -90, security: 'wpa2-psk', password: 'faraway123', behavior: 'unreachable', subnet: '192.168.2' },
   { ssid: 'Rollback-Fail-Test', bssid: '06:aa:bb:cc:dd:0c', channel: 11, band: '2.4GHz', baseSignal: -71, security: 'wpa2-psk', password: 'never-matches-1', behavior: 'rollback_fault', subnet: '192.168.99' },
+  // Real-device case from 1.1.0: authentication took 43 s, then DHCP needed time too.
+  { ssid: 'Slow-Auth-AP', bssid: '0e:aa:bb:cc:dd:0d', channel: 13, band: '2.4GHz', baseSignal: -73, security: 'wpa2-psk', password: 'slow-auth-1', behavior: 'normal', subnet: '192.168.88', authDelayMs: 43_000, dhcpDelayMs: 20_000 },
   { ssid: 'Rascal-Hidden', hidden: true, bssid: '02:11:32:aa:bb:0b', channel: 3, band: '2.4GHz', baseSignal: -63, security: 'wpa2-psk', password: 'hidden-pass', behavior: 'normal', subnet: '192.168.77' },
 ];
 
@@ -88,6 +95,7 @@ interface StationState {
   connectedSince: string | null;
   ipAddress: string | null;
   addressAcquiredAt: string | null;
+  addressAcquiredMono: number | null;
   /** True after a controlled/user disconnect: the simulated supplicant will not reconnect by itself. */
   suspended: boolean;
   wpaState: string;
@@ -109,12 +117,17 @@ interface ApState {
   config: ApConfig;
   state: AccessPointState;
   startedAt: number;
+  /** Physical radio channel (what iw reports). */
   runtimeChannel: number;
   runtimeBand: ApBand;
+  /** What `hostapd_cli status` reports: only updated when hostapd (re)starts. */
+  hostapdChannel: number;
+  /** Channel in hostapd-ap0.conf: written on start / by the guard's drift sync. */
+  hostapdConfChannel: number;
   ipAssigned: boolean;
   dhcpActive: boolean;
-  /** Root-owned expiring override written by the helper for panel-requested channel moves. */
-  channelOverride: { channel: number; band: ApBand; expiresAt: number } | null;
+  /** Root-owned override (expiry on the monotonic clock) written for panel-requested channel moves. */
+  channelOverride: { channel: number; band: ApBand; expiresMono: number } | null;
   /** Where the start-up script took the channel from on the last start. */
   channelSource: 'override' | 'sta' | 'default';
 }
@@ -124,16 +137,26 @@ export interface MockFaults {
   failRestores: number;
   /** Next AP restart leaves ap0 without its IP address (DHCP unusable). */
   apIpMissingOnce: boolean;
+  /** Every AP restart leaves ap0 without its IP address (persistent fault). */
+  apIpMissingAlways: boolean;
+}
+
+/** Persisted form of a guard transaction (mirrors /var/lib/rascal-helper/transaction). */
+export interface MockStoredTxn extends Omit<GuardTransaction, 'timeoutSeconds'> {
+  bootId: string;
+  deadlineMono: number;
 }
 
 export class MockEnvironment {
   readonly networks = MOCK_NETWORKS;
-  readonly station: StationState = { network: null, connectedSince: null, ipAddress: null, addressAcquiredAt: null, suspended: false, wpaState: 'DISCONNECTED' };
+  readonly station: StationState = { network: null, connectedSince: null, ipAddress: null, addressAcquiredAt: null, addressAcquiredMono: null, suspended: false, wpaState: 'DISCONNECTED' };
   readonly ap: ApState;
   bootedAt = Date.now() - 3 * 86400_000 - 4 * 3600_000 - 17 * 60_000;
   /** In-memory supplicant network list (what `wpa_cli list_networks` would show). */
   wpaLive: MockWpaNetwork[] = [];
-  readonly faults: MockFaults = { failRestores: 0, apIpMissingOnce: false };
+  readonly faults: MockFaults = { failRestores: 0, apIpMissingOnce: false, apIpMissingAlways: false };
+  /** Number of simulated `systemctl restart rascal-ap` (to detect restart loops). */
+  apRestarts = 0;
   /** Event order, used by tests to assert the sequence of radio operations. */
   readonly timeline: string[] = [];
   private readonly logs: LogEntryDto[] = [];
@@ -142,6 +165,7 @@ export class MockEnvironment {
   constructor(
     readonly speed: number,
     private readonly settings: SettingsRepository,
+    readonly clock: Clock,
   ) {
     const config = settings.get<ApConfig>('mock.ap.config') ?? DEFAULT_AP_CONFIG;
     this.ap = {
@@ -150,12 +174,38 @@ export class MockEnvironment {
       startedAt: this.bootedAt + 20_000,
       runtimeChannel: config.channel,
       runtimeBand: config.band,
+      hostapdChannel: config.channel,
+      hostapdConfChannel: config.channel,
       ipAssigned: true,
       dhcpActive: true,
       channelOverride: null,
       channelSource: 'default',
     };
     this.seedLogs();
+  }
+
+  // --- simulated root network lock (flock /run/rascal-helper/network.lock) -------------
+  private lockTail: Promise<void> = Promise.resolve();
+  /** Holders + waiters, updated synchronously (like flock: busy as soon as someone asked). */
+  private lockUsers = 0;
+
+  get networkLockHeld(): boolean {
+    return this.lockUsers > 0;
+  }
+
+  /** Waits for the lock (helper behaviour: flock -w). */
+  async withNetworkLock<T>(fn: () => Promise<T>): Promise<T> {
+    this.lockUsers++;
+    const prev = this.lockTail;
+    let release!: () => void;
+    this.lockTail = new Promise<void>((r) => (release = r));
+    try {
+      await prev;
+      return await fn();
+    } finally {
+      this.lockUsers--;
+      release();
+    }
   }
 
   mark(event: string): void {
@@ -188,11 +238,11 @@ export class MockEnvironment {
 
   // --- guard transaction (survives a simulated crash: stored in SQLite) ------------
 
-  get txn(): GuardTransaction | null {
-    return this.settings.get<GuardTransaction>('mock.guard.txn');
+  get txn(): MockStoredTxn | null {
+    return this.settings.get<MockStoredTxn>('mock.guard.txn');
   }
 
-  set txn(value: GuardTransaction | null) {
+  set txn(value: MockStoredTxn | null) {
     if (value) this.settings.set('mock.guard.txn', value);
     else this.settings.delete('mock.guard.txn');
   }
@@ -202,7 +252,7 @@ export class MockEnvironment {
    */
   decideApChannel(): { channel: number; band: ApBand; source: ApState['channelSource'] } {
     const ov = this.ap.channelOverride;
-    if (ov && ov.expiresAt > Date.now()) return { channel: ov.channel, band: ov.band, source: 'override' };
+    if (ov && ov.expiresMono > this.clock.monoNow()) return { channel: ov.channel, band: ov.band, source: 'override' };
     const sta = this.station.network;
     if (sta && sta.band !== '6GHz') return { channel: sta.channel, band: sta.band, source: 'sta' };
     return { channel: this.ap.config.channel, band: this.ap.config.band, source: 'default' };
@@ -213,6 +263,7 @@ export class MockEnvironment {
     this.log('hostapd', 'info', `${iface}: ${reason}`);
     this.log('hostapd', 'info', `${iface}: AP-DISABLED`);
     this.mark('ap:restart');
+    this.apRestarts++;
     this.ap.state = 'restarting';
     this.ap.ipAssigned = false;
     this.ap.dhcpActive = false;
@@ -220,12 +271,14 @@ export class MockEnvironment {
     const decision = this.decideApChannel();
     this.ap.runtimeChannel = decision.channel;
     this.ap.runtimeBand = decision.band;
+    this.ap.hostapdChannel = decision.channel;
+    this.ap.hostapdConfChannel = decision.channel;
     this.ap.channelSource = decision.source;
     this.log('rascal-ap-setup', 'info', `AP channel ${decision.channel} (${decision.band}) source=${decision.source}`);
     this.ap.state = 'active';
     this.ap.startedAt = Date.now();
     this.log('hostapd', 'info', `${iface}: AP-ENABLED`);
-    if (this.faults.apIpMissingOnce) {
+    if (this.faults.apIpMissingOnce || this.faults.apIpMissingAlways) {
       this.faults.apIpMissingOnce = false;
       this.log('rascal-ap-ready', 'error', `${iface}: failed to assign ${this.ap.config.ipAddress}`);
       return;
@@ -233,6 +286,26 @@ export class MockEnvironment {
     this.ap.ipAssigned = true;
     this.ap.dhcpActive = true;
     this.mark(`ap:up:${decision.channel}`);
+  }
+
+  /**
+   * Real-device behaviour seen in 1.1.0: wpa_supplicant (re)associates on its own (auto-connect,
+   * roaming, after reboot) and the single radio follows the station. ap0 keeps broadcasting on the
+   * new physical channel, but hostapd_cli and hostapd-ap0.conf still show the old one.
+   */
+  simulateStaAutoConnect(net: MockNetworkDef): void {
+    this.station.network = net;
+    this.station.connectedSince = new Date().toISOString();
+    this.station.ipAddress = `${net.subnet}.${100 + Math.floor(Math.random() * 100)}`;
+    this.station.addressAcquiredAt = new Date().toISOString();
+    this.station.addressAcquiredMono = this.clock.monoNow();
+    this.station.wpaState = 'COMPLETED';
+    this.station.suspended = false;
+    if (net.band !== '6GHz') {
+      this.ap.runtimeChannel = net.channel;
+      this.ap.runtimeBand = net.band;
+    }
+    this.log('wpa_supplicant', 'info', `wlan0: CTRL-EVENT-CONNECTED - Connection to ${net.bssid} completed (auto)`);
   }
 
   /** Simulated delay, scaled by MOCK_SPEED (higher = faster). */

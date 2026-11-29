@@ -3,10 +3,13 @@ import { Outlet } from 'react-router';
 import { MobileNav, Sidebar } from './Sidebar';
 import { Topbar } from './Topbar';
 import { ConnectionLostBanner, PendingApChangeBanner } from './GlobalBanners';
+import { OperationTrackerProvider } from '@/features/operations/OperationTracker';
+import { OperationStatusPanel } from '@/features/operations/OperationStatusPanel';
 
 export function AppLayout() {
   const [navOpen, setNavOpen] = useState(false);
   return (
+    <OperationTrackerProvider>
     <div className="min-h-screen">
       <Sidebar />
       <MobileNav open={navOpen} onClose={() => setNavOpen(false)} />
@@ -18,6 +21,8 @@ export function AppLayout() {
           <Outlet />
         </main>
       </div>
+      <OperationStatusPanel />
     </div>
+    </OperationTrackerProvider>
   );
 }

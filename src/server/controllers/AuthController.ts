@@ -25,7 +25,10 @@ export class AuthController {
   login = async (req: Request, res: Response) => {
     const { username, password } = body<LoginBody>(req);
     const { token, info } = await this.auth.login(username, password, { ip: req.clientIp, userAgent: req.get('user-agent') ?? null });
-    res.cookie(this.config.security.cookieName, token, { ...this.cookieOptions(), maxAge: this.config.security.sessionTtlMs });
+    // Session cookie without Expires/Max-Age: the device has no RTC, so an Expires date computed
+    // from its clock can already lie in the past for the browser. Lifetime is enforced server-side
+    // on the monotonic clock (absolute TTL + idle timeout + boot binding).
+    res.cookie(this.config.security.cookieName, token, this.cookieOptions());
     ok(res, info);
   };
 

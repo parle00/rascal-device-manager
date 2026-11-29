@@ -24,7 +24,7 @@ export function createApp(c: AppContainer, modules: ServerModule[] = coreModules
   app.use(
     '/api',
     requestLogger(c.logger.child('http')),
-    apiRateLimit(config.security.apiRateLimitPerMinute),
+    apiRateLimit(config.security.apiRateLimitPerMinute, c.clock),
     (_req, res, next) => {
       res.setHeader('Cache-Control', 'no-store');
       next();

@@ -2,6 +2,7 @@ import type { LogLevel, LogsDto, PowerActionResultDto, ServiceStatusDto, SystemI
 import type { AppConfig } from '../config/env';
 import { APP_VERSION } from '../config/version';
 import type { ISystemProvider } from '../providers/interfaces';
+import type { Clock } from '../utils/clock';
 import type { EventBus } from '../utils/eventBus';
 import { getRecentAppLogs } from '../utils/logger';
 import { nowIso } from '../utils/time';
@@ -19,6 +20,7 @@ export class SystemService {
     private readonly audit: AuditService,
     private readonly bus: EventBus,
     private readonly config: AppConfig,
+    private readonly clock: Clock,
   ) {}
 
   initialize(): Promise<void> {
@@ -39,9 +41,9 @@ export class SystemService {
 
   /** Cached for 2 s so several open dashboards don't multiply /proc reads on a Pi Zero. */
   async getResources(): Promise<SystemResourcesDto> {
-    if (this.resourcesCache && Date.now() - this.resourcesCache.at < 2000) return this.resourcesCache.value;
+    if (this.resourcesCache && this.clock.monoNow() - this.resourcesCache.at < 2000) return this.resourcesCache.value;
     const value = await this.provider.getResources();
-    this.resourcesCache = { at: Date.now(), value };
+    this.resourcesCache = { at: this.clock.monoNow(), value };
     return value;
   }
 

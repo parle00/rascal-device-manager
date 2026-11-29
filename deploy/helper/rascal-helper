@@ -66,6 +66,17 @@ restart_ap_and_verify() { # expected_channel (optional)
 cmd="${1:-}"
 shift || true
 
+# Every command that changes network/AP/power state holds the root network lock, so the panel
+# (through this helper) and rascal-network-guard never change the network at the same time.
+case "$cmd" in
+  wifi-configure-network|wifi-select-network|wifi-enable-network|wifi-disable-network|wifi-remove-network|\
+  wifi-set-priority|wifi-save-config|wifi-disconnect|wifi-reconnect|wifi-reconfigure|wifi-dhcp-renew|\
+  wifi-flush-addr|wifi-restore-config|ap-restore|ap-update|ap-set-channel|ap-channel-clear|ap-recover|\
+  txn-begin|txn-end|service-restart|system-reboot|system-poweroff)
+    rascal_lock 90 || die "network is busy (another network change or the network guard holds the lock)"
+    ;;
+esac
+
 case "$cmd" in
   # ---------------------------------------------------------------- read-only
   wifi-scan)          rascal_wpa scan ;;
@@ -80,8 +91,8 @@ case "$cmd" in
   ap-status)          hostapd_cli -i "$AP_IF" status ;;
   txn-status)
     if rascal_txn_read; then
-      printf 'KIND=%s\nID=%s\nDEADLINE=%s\nWIFI_BACKUP=%s\nAP_BACKUP=%s\nPREV_CHANNEL=%s\nPREV_HW_MODE=%s\nATTEMPTS=%s\n' \
-        "$TXN_KIND" "$TXN_ID" "$TXN_DEADLINE" "${TXN_WIFI_BACKUP:--}" "${TXN_AP_BACKUP:--}" "${TXN_PREV_CHANNEL:--}" "${TXN_PREV_HW_MODE:--}" "$TXN_ATTEMPTS"
+      printf 'KIND=%s\nID=%s\nBOOT_ID=%s\nDEADLINE_MONO=%s\nREMAINING=%s\nFROM_PREVIOUS_BOOT=%s\nWIFI_BACKUP=%s\nAP_BACKUP=%s\nPREV_CHANNEL=%s\nPREV_HW_MODE=%s\nATTEMPTS=%s\n' \
+        "$TXN_KIND" "$TXN_ID" "$TXN_BOOT_ID" "$TXN_DEADLINE" "$TXN_REMAINING" "$TXN_FROM_PREVIOUS_BOOT" "${TXN_WIFI_BACKUP:--}" "${TXN_AP_BACKUP:--}" "${TXN_PREV_CHANNEL:--}" "${TXN_PREV_HW_MODE:--}" "$TXN_ATTEMPTS"
     else
       echo none
     fi
@@ -209,6 +220,13 @@ case "$cmd" in
     # deriving one from wlan0 (which is disconnected during a switch) or the default.
     (( ttl > 0 )) && rascal_override_write "$channel" "$hw_mode" "$ttl"
     rascal_apply_channel "$channel" "$hw_mode"
+    # Already broadcasting healthily on this channel: no restart (no outage for local clients).
+    if rascal_ap_health && [[ "$H_CHANNEL" == "$channel" ]]; then
+      rascal_log "ap-set-channel $channel: radio already on this channel, no restart"
+      exit 0
+    fi
+    # Optional, same band only: hostapd CSA; falls back to the proven restart.
+    if rascal_try_csa "$channel" "$hw_mode" && rascal_wait_ap_healthy 10 "$channel"; then exit 0; fi
     restart_ap_and_verify "$channel"
     ;;
   ap-channel-clear)   rascal_override_clear ;;
@@ -220,11 +238,12 @@ case "$cmd" in
   # ---------------------------------------------------------------- transactions
   txn-begin)
     rascal_need_changes
-    kind="${1:-}"; id="${2:-}"; deadline="${3:-}"; wifi_b="${4:-}"; ap_b="${5:-}"; prev_ch="${6:-}"; prev_hw="${7:-}"
+    kind="${1:-}"; id="${2:-}"; timeout_s="${3:-}"; wifi_b="${4:-}"; ap_b="${5:-}"; prev_ch="${6:-}"; prev_hw="${7:-}"
     [[ "$kind" =~ ^(wifi\.connect|ap\.config)$ ]] || die "invalid kind"
     [[ "$id" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] || die "invalid id"
-    now="$(date +%s)"
-    [[ "$deadline" =~ ^[0-9]{10}$ ]] && (( deadline > now && deadline <= now + 7200 )) || die "invalid deadline"
+    # Relative timeout → deadline on the monotonic clock (seconds since boot) + boot id.
+    is_int "$timeout_s" && (( timeout_s >= 1 && timeout_s <= 7200 )) || die "invalid timeout"
+    deadline=$(( $(rascal_uptime) + timeout_s ))
     [[ "$wifi_b" == "-" ]] || is_backup_id "$wifi_b" || die "invalid wifi backup id"
     [[ "$ap_b" == "-" ]] || is_backup_id "$ap_b" || die "invalid ap backup id"
     if [[ "$prev_ch" != "-" || "$prev_hw" != "-" ]]; then rascal_valid_channel "$prev_ch" "$prev_hw" || die "invalid previous channel"; fi

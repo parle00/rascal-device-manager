@@ -34,10 +34,15 @@ export const setCsrfToken = (token: string | null) => {
 
 type Listener = () => void;
 let connectionLost = false;
+/** performance.now() when the device became unreachable (monotonic, unaffected by clock changes). */
+let lostSince: number | null = null;
 const connectionListeners = new Set<Listener>();
+const monoNow = () => (typeof performance !== 'undefined' ? performance.now() : Date.now());
 
 export const connectionStore = {
   get: () => connectionLost,
+  /** Milliseconds the device has been unreachable (0 when reachable). */
+  lostForMs: () => (lostSince === null ? 0 : monoNow() - lostSince),
   subscribe: (l: Listener) => {
     connectionListeners.add(l);
     return () => connectionListeners.delete(l);
@@ -45,9 +50,15 @@ export const connectionStore = {
   set(value: boolean) {
     if (connectionLost === value) return;
     connectionLost = value;
+    lostSince = value ? monoNow() : null;
     connectionListeners.forEach((l) => l());
   },
 };
+
+// The browser's own connectivity signal: losing the device's Wi-Fi often shows up here first.
+if (typeof window !== 'undefined') {
+  window.addEventListener('offline', () => connectionStore.set(true));
+}
 
 let unauthorizedHandler: ((code: ErrorCode) => void) | null = null;
 export const onAuthError = (handler: (code: ErrorCode) => void) => {
