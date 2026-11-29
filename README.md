@@ -1,0 +1,226 @@
+# Rascal Device Manager
+
+Raspberry Pi tabanlı Rascal IoT cihazları için yerel, çevrimdışı çalışan cihaz yönetim paneli.
+
+Cihaz kendi Wi-Fi ağını (`Rascal-Device`) yayınlar. Kullanıcı bu ağa bağlanıp `http://192.168.1.1` adresinden giriş yapar; çevredeki Wi-Fi ağlarını tarayıp cihazı İnternet'e bağlar, yerel erişim noktasını, bağlı cihazları ve sistemi yönetir. Panel hiçbir şekilde İnternet bağlantısına ihtiyaç duymaz.
+
+| Katman | Teknoloji |
+|---|---|
+| Frontend | React 19, Vite, TypeScript, Tailwind CSS, Lucide, React Router, TanStack Query |
+| Backend | Node.js, Express 5, TypeScript, SQLite (better-sqlite3), Zod |
+| Çalışma | Tek Node.js servisi (API + statik build), Docker gerekmez, Pi 4 ve Pi Zero 2 W |
+
+## Özellikler
+
+- **Wi-Fi yönetimi:** tarama, arama, sinyale/isme göre sıralama, SSID/BSSID/sinyal/kanal/bant/güvenlik bilgisi, şifreli ve gizli ağlara bağlanma, bağlantıyı kesme, bağlantı detayları, adım adım bağlantı ilerlemesi (Connecting → Authenticating → Obtaining IP Address → Internet Available / Connected Without Internet / Incorrect Password / Network Unavailable / Connection Failed).
+- **Tek radyo farkındalığı:** AP + STA aynı kanalı paylaştığı için her ağda "kanal değişimi / bant değişimi / desteklenmiyor" uyarısı; AP otomatik olarak hedef kanala taşınır.
+- **Otomatik rollback:** başarısız bağlantıda önceki ağ ve AP kanalı geri yüklenir, yerel erişim doğrulanır.
+- **Kayıtlı ağlar:** öncelik sıralama, otomatik bağlanma, son bağlantı tarihi, bağlan, unut. Şifreler API'den asla dönmez.
+- **Access Point:** SSID, şifre, güvenlik, kanal/bant, IP, alt ağ maskesi, DHCP aralığı. Bağlantıyı kesebilecek değişiklikler için **onay penceresi + otomatik geri alma**.
+- **Bağlı cihazlar:** IP, MAC, hostname, bağlantı süresi, son görülme, sinyal (bilinmeyen değerler uydurulmaz, "—" gösterilir).
+- **Sistem:** cihaz bilgileri, kaynaklar, servis durumları, canlı loglar (kaynak/seviye filtresi), yeniden başlatma/kapatma (onaylı).
+- **Dashboard:** cihaz, CPU/sıcaklık (mini grafik), RAM, disk, IP'ler, İnternet ve Wi-Fi durumu (ayrı ayrı), AP durumu, istemci sayısı, servisler — otomatik yenilenir.
+- **Güvenlik:** scrypt parola hash, HTTP-only + SameSite=Strict oturum cookie'si, CSRF token, oturum süre sınırları, giriş rate limit, ilk girişte zorunlu parola değişimi, katı CSP, root olmayan servis + sınırlı yetkili helper. Ayrıntılar: [docs/SECURITY.md](docs/SECURITY.md).
+- **Arayüz:** koyu (varsayılan) / açık tema, masaüstünde sidebar, mobilde açılır menü, skeleton/empty/error durumları, toast bildirimleri, onay diyalogları, cihaz erişilemez olduğunda otomatik toparlanma.
+
+## Hızlı başlangıç (geliştirme, Mock Mode)
+
+Gereksinim: Node.js **20.19+** (22 LTS önerilir).
+
+```bash
+npm install
+npm run dev
+```
+
+- Arayüz: <http://localhost:5173> (Vite, `/api` isteklerini 3000'e yönlendirir)
+- API: <http://127.0.0.1:3000/api>
+- Geliştirme hesabı: **`admin` / `rascal-admin`** (yalnızca `NODE_ENV=development` ve `ADMIN_INITIAL_PASSWORD` boşken; production'da asla kullanılmaz)
+
+Varsayılan mod `DEVICE_MODE=mock`'tur: hiçbir sistem komutu çalıştırılmaz, bilgisayarınızın ağına veya servislerine dokunulmaz. İsteğe bağlı ayarlar için `.env.example` dosyasını `.env` olarak kopyalayın. Demo'ları hızlandırmak için `MOCK_SPEED=5`.
+
+Veritabanı `./data/rascal.db` dosyasındadır; sıfırlamak için sunucuyu durdurup `data/` içeriğini silin.
+
+### Mock Mode test senaryoları
+
+Wi-Fi ekranının altındaki "Mock Mode test scenarios" panelinde de listelenir.
+
+| Ağ | Şifre | Sonuç |
+|---|---|---|
+| Rascal-Home | `rascal1234` | Bağlanır, İnternet var (kayıtlı olarak gelir, açılışta otomatik bağlanır) |
+| Rascal-Office-5G | `office2024!` | 5 GHz → AP bant değiştirir, İnternet var |
+| Lab-IoT | `iot-lab-2024` | WPA3-SAE, kanal değişimi |
+| CoffeeCorner_Guest / Workshop-Printer | (açık) | Connected Without Internet |
+| TP-Link_8A3F | `tplink8a3f` | Kimlik doğrular ama IP alamaz → Connection Failed |
+| FarAway-AP | `faraway123` | Network Unavailable (taramalarda kaybolup görünebilir) |
+| Neighbor-Network | bilinmiyor | Incorrect Password |
+| Rascal-Hidden (gizli) | `hidden-pass` | "Hidden network" ile bağlanılır |
+| Radar-Zone-5G / Corporate-WLAN | — | Desteklenmiyor (DFS kanalı / Enterprise) |
+| Herhangi bir ağ | `wrongpassword` | Her zaman Incorrect Password |
+
+Diğer simülasyonlar: AP değişikliği onaylanmazsa geri alınır; yeniden başlatma/kapatma yalnızca loglanır (bilgisayarınız etkilenmez); sistem metrikleri ve servisler gerçekçi şekilde değişir.
+
+## Komutlar
+
+| Komut | Açıklama |
+|---|---|
+| `npm run dev` | Sunucu (tsx watch) + Vite dev server |
+| `npm run dev:server` / `npm run dev:client` | Ayrı ayrı |
+| `npm run typecheck` | Sunucu ve istemci için TypeScript kontrolü |
+| `npm test` | Tüm otomatik testler (Vitest + Supertest) |
+| `npm run test:watch` | Testleri izleme modunda çalıştırır |
+| `npm run build` | Typecheck + istemci build (`dist/client`) + sunucu bundle (`dist/server/index.js`) |
+| `npm start` | Production modunda tek servis (`NODE_ENV=production`) |
+| `npm run package` | Cihaza kopyalanacak `release/rascal-device-manager-<sürüm>.tar.gz` paketini oluşturur |
+
+## Testler
+
+```bash
+npm test
+```
+
+8 test dosyası, 83 test. Hepsi Mock Mode ve bellek içi SQLite ile çalışır:
+
+- `auth.test.ts` — giriş/çıkış, cookie bayrakları, CSRF, cross-origin reddi, rate limit, parola değiştirme ve oturum iptali, boşta kalma süresi, production'da zorunlu parola değişimi ve rastgele ilk şifre
+- `wifi.test.ts` — tarama, başarılı bağlantı ve AP kanal takibi, yanlış şifre + rollback, İnternet'siz bağlantı, ağ bulunamadı, DHCP hatası, gizli ağ, desteklenmeyen ağlar, işlem kilidi, şifrelerin yanıtlarda bulunmaması, kayıtlı ağ öncelik/otomatik bağlanma/unutma, açılışta otomatik bağlanma
+- `accessPoint.test.ts` — doğrulama, onay akışı, geri alma, zaman aşımıyla otomatik geri alma, yeniden başlatma sonrası kurtarma, STA bağlıyken kanal kilidi
+- `system.test.ts` — bilgi/kaynak/servis/log, güç işlemleri (simüle), standart hata zarfı, güvenlik başlıkları, istemci allowlist'i
+- `parsers.test.ts` — Linux araç çıktısı ayrıştırıcıları (wpa_cli, iw, dnsmasq, hostapd, /proc, systemctl, journalctl)
+- `security.test.ts` — CommandRunner argüman güvenliği (süreç başlatmadan), scrypt, WPA PSK test vektörü, rate limiter, kanal etkisi kuralları
+- `client/*.test.ts` — paylaşılan ağ yardımcıları, bağlantı adımı hesaplama, form doğrulama, formatlama
+
+## Proje yapısı
+
+```
+├── src/
+│   ├── shared/     İstemci + sunucu ortak tipleri ve doğrulama yardımcıları
+│   ├── server/     Express API (controllers, routes, services, providers, repositories, middleware, …)
+│   └── client/     React uygulaması (features, components, hooks, modules)
+├── tests/          Vitest testleri
+├── scripts/        install.sh, update.sh, uninstall.sh, build/paketleme script'leri
+├── deploy/         systemd unit, ayrıcalıklı helper, sudoers kuralı, ağ entegrasyon rehberi
+└── docs/           ARCHITECTURE.md, SECURITY.md
+```
+
+Ayrıntılı mimari ve yeni modül ekleme rehberi: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+
+## API
+
+Tüm yanıtlar `{ success, data }` veya `{ success: false, error: { code, message, details?, requestId } }` biçimindedir. Durum değiştiren isteklerde `X-CSRF-Token` başlığı zorunludur. Uzun süren işlemler `202 { operationId }` döner ve `GET /api/operations/:id` ile izlenir.
+
+| Metot | Yol | Açıklama |
+|---|---|---|
+| GET | `/api/health` | Sağlık kontrolü (public) |
+| GET | `/api/meta` | Uygulama sürümü, çalışma modu, modüller (public) |
+| POST | `/api/auth/login` | Giriş → oturum cookie'si + CSRF token |
+| POST | `/api/auth/logout` | Çıkış |
+| GET | `/api/auth/me` | Mevcut oturum |
+| POST | `/api/auth/change-password` | Parola değiştir (diğer oturumları kapatır) |
+| GET | `/api/dashboard/summary` | Dashboard verisi tek istekte |
+| GET | `/api/wifi/status` | wlan0 bağlantı + İnternet durumu |
+| GET | `/api/wifi/networks` | Son tarama sonuçları |
+| POST | `/api/wifi/scan` | Tarama başlat → operation |
+| POST | `/api/wifi/connect` | Bağlan → operation |
+| POST | `/api/wifi/disconnect` | Bağlantıyı kes → operation |
+| GET | `/api/wifi/saved` | Kayıtlı ağlar |
+| PATCH | `/api/wifi/saved/:id` | `{ autoConnect?, priority? }` |
+| DELETE | `/api/wifi/saved/:id` | Ağı unut |
+| GET | `/api/access-point/status` | AP durumu, yetenekler, bekleyen değişiklik |
+| GET | `/api/access-point/config` | AP yapılandırması (şifresiz) |
+| PATCH | `/api/access-point/config` | Yapılandırmayı değiştir → operation |
+| POST | `/api/access-point/config/confirm` | Bekleyen değişikliği onayla |
+| POST | `/api/access-point/config/revert` | Bekleyen değişikliği geri al |
+| GET | `/api/access-point/clients` | Bağlı cihazlar |
+| GET | `/api/system/info` | Cihaz bilgileri |
+| GET | `/api/system/resources` | CPU, sıcaklık, RAM, disk |
+| GET | `/api/system/services` | Servis durumları |
+| GET | `/api/system/logs?source=&level=&limit=` | Loglar |
+| POST | `/api/system/reboot` | `{ "confirm": true }` gerekli |
+| POST | `/api/system/shutdown` | `{ "confirm": true }` gerekli |
+| GET | `/api/operations[?active=true]` | Son / aktif işlemler |
+| GET | `/api/operations/:id` | İşlem durumu ve geçmişi |
+
+## Production ve deployment
+
+> Kurulum script'leri hazırdır ancak bu projede **hiçbiri çalıştırılmamıştır**. Cihaz üzerindeki kurulum manuel yapılacaktır.
+
+### 1. Derleme ve paketleme (geliştirme bilgisayarında)
+
+```bash
+npm ci
+npm test
+npm run build
+npm run package        # → release/rascal-device-manager-1.0.0.tar.gz
+```
+
+Cihazda derleme yapmak isterseniz `install.sh --build` kullanılabilir (Pi Zero 2 W'da önerilmez).
+
+### 2. Kurulum (Raspberry Pi üzerinde)
+
+```bash
+tar xzf rascal-device-manager-1.0.0.tar.gz
+cd rascal-device-manager-1.0.0
+sudo ./scripts/install.sh               # Linux Mode, sistem değişiklikleri KAPALI
+# sudo ./scripts/install.sh --mock      # cihazda yalnızca arayüzü denemek için
+# sudo ./scripts/install.sh --no-start  # servisi başlatmadan
+```
+
+Script şunları yapar: `rascal` sistem kullanıcısı, `/opt/rascal-device-manager`, `/etc/rascal-device-manager/rascal.env` (yoksa), ayrıcalıklı helper + `helper.conf` (`ALLOW_CHANGES=false`), doğrulanmış sudoers kuralı, systemd unit. hostapd, dnsmasq, Netplan ve wpa_supplicant dosyalarına **dokunmaz**.
+
+İlk yönetici şifresi:
+
+```bash
+sudo cat /var/lib/rascal-device-manager/initial-admin-password.txt
+# veya: journalctl -u rascal-device-manager | grep -A3 "Initial administrator"
+```
+
+İlk girişte şifre değiştirilmesi zorunludur; ardından dosyayı silin.
+
+### 3. Port 80 ve 192.168.1.1
+
+systemd unit `AmbientCapabilities=CAP_NET_BIND_SERVICE` ile root olmadan port 80'e bağlanır. Varsayılan `rascal.env`:
+
+```ini
+HOST=192.168.1.1        # yalnızca yerel AP arayüzünde dinle
+PORT=80
+ALLOWED_CLIENT_CIDRS=192.168.1.0/24
+```
+
+Alternatifler (sysctl, iptables yönlendirme, reverse proxy) ve ayrıntılar: [deploy/network-integration.md](deploy/network-integration.md#4-port-80-ve-19216811-üzerinden-erişim).
+
+### 4. Gerçek ağ entegrasyonunu etkinleştirme
+
+Linux Mode kurulumdan sonra **salt-okunur** çalışır. Değişiklikleri açmadan önce [deploy/network-integration.md](deploy/network-integration.md) içindeki adımları (yönetilen hostapd kopyası, wpa_supplicant gereksinimleri, AP+STA kanal kısıtı, doğrulama listesi) uygulayın, ardından:
+
+```bash
+sudo sed -i 's/^ALLOW_CHANGES=.*/ALLOW_CHANGES=true/' /etc/rascal-device-manager/helper.conf
+sudo sed -i 's/^LINUX_ALLOW_SYSTEM_CHANGES=.*/LINUX_ALLOW_SYSTEM_CHANGES=true/' /etc/rascal-device-manager/rascal.env
+sudo systemctl restart rascal-device-manager
+```
+
+### 5. Güncelleme ve kaldırma
+
+```bash
+sudo ./scripts/update.sh       # yeni paket dizininden; sağlık kontrolü başarısızsa otomatik geri döner
+sudo ./scripts/uninstall.sh    # uygulamayı kaldırır, yapılandırma ve veriyi korur
+sudo ./scripts/uninstall.sh --purge   # yapılandırma, veri ve kullanıcıyı da siler
+```
+
+### Servis yönetimi
+
+```bash
+systemctl status rascal-device-manager
+journalctl -u rascal-device-manager -f
+sudo systemctl restart rascal-device-manager
+```
+
+## HTTP ve HTTPS
+
+Varsayılan erişim `http://192.168.1.1`'dir: sertifika gerektirmez ve her cihazda uyarısız çalışır, ancak trafik yalnızca Wi-Fi katmanında (WPA2/WPA3) şifrelenir. HTTPS için reverse proxy (ör. Caddy `tls internal`) + `COOKIE_SECURE=true` + `TRUST_PROXY=true` kullanılabilir. Karşılaştırma ve örnek yapılandırma: [docs/SECURITY.md](docs/SECURITY.md#6-http-ile-yerel-erişim-vs-https-ile-güvenli-erişim).
+
+## Çevrimdışı çalışma
+
+Tüm kaynaklar build çıktısında bulunur: CDN, Google Fonts, harici script, ikon servisi veya harici görsel yoktur. Yazı tipi olarak sistem fontları kullanılır, ikonlar (Lucide) bundle'a dahildir. CSP `default-src 'self'` ile harici yüklemeleri tarayıcı seviyesinde de engeller.
+
+## Gelecek modüller
+
+Mimari; kamera yönetimi ve canlı görüntü, servo/GPIO, sensörler, Bluetooth, WebSocket/SignalR, cihaz güncelleme ve IoT yapılandırma modüllerinin çekirdeğe dokunmadan eklenebileceği şekilde tasarlandı (sunucu ve istemci modül kayıtları, provider arayüzleri, `EventBus`). Bkz. [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#genişletilebilirlik).

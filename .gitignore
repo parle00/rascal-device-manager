@@ -1,0 +1,9 @@
+node_modules/
+dist/
+release/
+data/*
+!data/.gitkeep
+.env
+*.log
+coverage/
+.DS_Store

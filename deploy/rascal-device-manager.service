@@ -1,0 +1,57 @@
+# /etc/systemd/system/rascal-device-manager.service
+# Installed by scripts/install.sh. Runs as the unprivileged "rascal" user.
+[Unit]
+Description=Rascal Device Manager (local device management panel)
+Documentation=file:///opt/rascal-device-manager/README.md
+# The panel binds to the AP address (192.168.1.1); start after the AP is configured.
+After=network.target systemd-networkd.service rascal-ap.service rascal-dhcp.service
+Wants=rascal-ap.service rascal-dhcp.service
+
+[Service]
+Type=simple
+User=rascal
+Group=rascal
+# systemd-journal: read logs for the System screen. netdev: wpa_supplicant control socket (Ubuntu default group).
+SupplementaryGroups=systemd-journal netdev
+WorkingDirectory=/opt/rascal-device-manager
+EnvironmentFile=/etc/rascal-device-manager/rascal.env
+Environment=NODE_ENV=production
+# Keeps memory predictable on a Raspberry Pi Zero 2 W (512 MB RAM).
+Environment=NODE_OPTIONS=--max-old-space-size=128
+ExecStart=/usr/bin/node /opt/rascal-device-manager/dist/server/index.js
+Restart=always
+RestartSec=3
+TimeoutStopSec=10
+
+# Data directory (/var/lib/rascal-device-manager), created and owned by systemd for User=.
+StateDirectory=rascal-device-manager
+StateDirectoryMode=0700
+
+# Port 80 without root: grant only the capability to bind privileged ports.
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+# CapabilityBoundingSet is intentionally not restricted: it would also limit the root helper
+# started through sudo (it needs e.g. CAP_DAC_OVERRIDE for control sockets, CAP_CHOWN for config files).
+
+# --- Hardening -----------------------------------------------------------------
+# NOTE: NoNewPrivileges / RestrictSUIDSGID must stay off: the app reaches the privileged
+# helper through sudo (a setuid binary). The helper inherits this sandbox, so the paths it
+# writes are listed in ReadWritePaths. Validate on the device before tightening further.
+ProtectSystem=strict
+ReadWritePaths=/etc/rascal-device-manager /var/lib/rascal-helper
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=false
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ProtectClock=true
+LockPersonality=true
+RestrictRealtime=true
+RestrictNamespaces=true
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+MemoryHigh=200M
+MemoryMax=300M
+
+[Install]
+WantedBy=multi-user.target

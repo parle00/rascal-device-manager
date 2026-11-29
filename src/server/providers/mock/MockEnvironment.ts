@@ -1,0 +1,170 @@
+import type { AccessPointState, LogEntryDto, LogLevel, WifiBand, WifiSecurity } from '@shared/types';
+import { channelToFrequency } from '@shared/network';
+import type { ApConfig } from '../../models';
+import type { SettingsRepository } from '../../repositories/SettingsRepository';
+import { sleep } from '../../utils/async';
+
+/**
+ * Behaviour of a simulated network when the device tries to join it.
+ *  - normal:              joins, Internet available
+ *  - no_internet:         joins, gets an IP but has no Internet (captive portal / isolated LAN)
+ *  - unreachable:         association never completes (Network Unavailable)
+ *  - dhcp_failure:        authenticates but never gets an IP address (Connection Failed)
+ */
+export type MockBehavior = 'normal' | 'no_internet' | 'unreachable' | 'dhcp_failure';
+
+export interface MockNetworkDef {
+  ssid: string;
+  /** For hidden networks the SSID is not broadcast; `ssid` is the real name used to join. */
+  hidden?: boolean;
+  bssid: string;
+  channel: number;
+  band: WifiBand;
+  baseSignal: number;
+  security: WifiSecurity;
+  password?: string;
+  behavior: MockBehavior;
+  /** /24 prefix handed out by the simulated router, e.g. "192.168.0". */
+  subnet: string;
+}
+
+/**
+ * The simulated radio environment. Every scenario documented in README.md lives here.
+ * A password of "wrongpassword" is always rejected regardless of network.
+ */
+export const MOCK_NETWORKS: MockNetworkDef[] = [
+  { ssid: 'Rascal-Home', bssid: 'a4:2b:b0:11:22:01', channel: 6, band: '2.4GHz', baseSignal: -47, security: 'wpa2-psk', password: 'rascal1234', behavior: 'normal', subnet: '192.168.0' },
+  { ssid: 'Rascal-Office-5G', bssid: 'f0:9f:c2:33:44:02', channel: 36, band: '5GHz', baseSignal: -61, security: 'wpa2-wpa3', password: 'office2024!', behavior: 'normal', subnet: '10.20.30' },
+  { ssid: 'CoffeeCorner_Guest', bssid: '00:1d:7e:55:66:03', channel: 11, band: '2.4GHz', baseSignal: -69, security: 'open', behavior: 'no_internet', subnet: '172.16.4' },
+  { ssid: 'Lab-IoT', bssid: 'b8:27:eb:77:88:04', channel: 1, band: '2.4GHz', baseSignal: -58, security: 'wpa3-sae', password: 'iot-lab-2024', behavior: 'normal', subnet: '192.168.50' },
+  { ssid: 'Neighbor-Network', bssid: '9c:3d:cf:99:aa:05', channel: 1, band: '2.4GHz', baseSignal: -78, security: 'wpa2-psk', password: 'n31ghb0r-s3cret', behavior: 'normal', subnet: '192.168.1' },
+  { ssid: 'TP-Link_8A3F', bssid: '50:c7:bf:8a:3f:06', channel: 6, band: '2.4GHz', baseSignal: -82, security: 'wpa-wpa2-psk', password: 'tplink8a3f', behavior: 'dhcp_failure', subnet: '192.168.0' },
+  { ssid: 'Workshop-Printer', bssid: 'ec:b1:d7:12:34:07', channel: 6, band: '2.4GHz', baseSignal: -66, security: 'open', behavior: 'no_internet', subnet: '192.168.223' },
+  { ssid: 'Corporate-WLAN', bssid: '00:3a:98:ab:cd:08', channel: 44, band: '5GHz', baseSignal: -72, security: 'wpa2-enterprise', behavior: 'normal', subnet: '10.0.0' },
+  { ssid: 'Radar-Zone-5G', bssid: '34:97:f6:de:ad:09', channel: 100, band: '5GHz', baseSignal: -74, security: 'wpa2-psk', password: 'radar-zone', behavior: 'normal', subnet: '192.168.10' },
+  { ssid: 'FarAway-AP', bssid: 'c0:25:e9:fa:12:0a', channel: 13, band: '2.4GHz', baseSignal: -90, security: 'wpa2-psk', password: 'faraway123', behavior: 'unreachable', subnet: '192.168.2' },
+  { ssid: 'Rascal-Hidden', hidden: true, bssid: '02:11:32:aa:bb:0b', channel: 3, band: '2.4GHz', baseSignal: -63, security: 'wpa2-psk', password: 'hidden-pass', behavior: 'normal', subnet: '192.168.77' },
+];
+
+export const MOCK_GLOBAL_WRONG_PASSWORD = 'wrongpassword';
+
+const DEFAULT_AP_CONFIG: ApConfig = {
+  ssid: 'Rascal-Device',
+  security: 'wpa2-psk',
+  passphrase: 'rascal-setup-2024',
+  ipAddress: '192.168.1.1',
+  subnetMask: '255.255.255.0',
+  dhcpStart: '192.168.1.10',
+  dhcpEnd: '192.168.1.200',
+  channel: 6,
+  band: '2.4GHz',
+  countryCode: 'TR',
+};
+
+export interface MockClientDef {
+  macAddress: string;
+  ipSuffix: number;
+  hostname: string | null;
+  baseSignal: number | null;
+  /** Seconds after AP start the client associated. */
+  joinOffset: number;
+  /** Lease present but station no longer associated. */
+  stale?: boolean;
+}
+
+export const MOCK_CLIENTS: MockClientDef[] = [
+  { macAddress: '3c:22:fb:4e:10:aa', ipSuffix: 23, hostname: 'iPhone', baseSignal: -42, joinOffset: 30 },
+  { macAddress: 'a8:5e:45:91:0c:3d', ipSuffix: 57, hostname: 'DESKTOP-7Q2LM9K', baseSignal: -55, joinOffset: 300 },
+  { macAddress: 'da:a1:19:6f:2e:81', ipSuffix: 112, hostname: null, baseSignal: -67, joinOffset: 1200 },
+  { macAddress: 'b0:be:83:20:77:1c', ipSuffix: 140, hostname: 'galaxy-tab-s7', baseSignal: null, joinOffset: 0, stale: true },
+];
+
+interface StationState {
+  network: MockNetworkDef | null;
+  connectedSince: string | null;
+  ipSuffix: number;
+  disconnectedByUser: boolean;
+}
+
+interface ApState {
+  config: ApConfig;
+  state: AccessPointState;
+  startedAt: number;
+  runtimeChannel: number;
+}
+
+export class MockEnvironment {
+  readonly networks = MOCK_NETWORKS;
+  readonly station: StationState = { network: null, connectedSince: null, ipSuffix: 0, disconnectedByUser: false };
+  readonly ap: ApState;
+  bootedAt = Date.now() - 3 * 86400_000 - 4 * 3600_000 - 17 * 60_000;
+  /** Credentials the simulated wpa_supplicant "remembers" (by SSID). */
+  readonly storedCredentials = new Map<string, string>();
+  private readonly logs: LogEntryDto[] = [];
+  private logSeq = 0;
+
+  constructor(
+    readonly speed: number,
+    private readonly settings: SettingsRepository,
+  ) {
+    const config = settings.get<ApConfig>('mock.ap.config') ?? DEFAULT_AP_CONFIG;
+    this.ap = { config, state: 'active', startedAt: this.bootedAt + 20_000, runtimeChannel: config.channel };
+    this.seedLogs();
+  }
+
+  /** Simulated delay, scaled by MOCK_SPEED (higher = faster). */
+  delay(ms: number, signal?: AbortSignal): Promise<void> {
+    return sleep(Math.max(1, Math.round(ms / this.speed)), signal);
+  }
+
+  persistApConfig(): void {
+    this.settings.set('mock.ap.config', this.ap.config);
+  }
+
+  saveSetting<T>(key: string, value: T): void {
+    this.settings.set(key, value);
+  }
+
+  loadSetting<T>(key: string): T | null {
+    return this.settings.get<T>(key);
+  }
+
+  apFrequency(): number {
+    return channelToFrequency(this.ap.runtimeChannel, this.ap.config.band);
+  }
+
+  log(source: string, level: LogLevel, message: string): void {
+    this.logs.push({ id: `mock-${++this.logSeq}`, timestamp: new Date().toISOString(), level, source, message });
+    if (this.logs.length > 400) this.logs.shift();
+  }
+
+  getLogs(): LogEntryDto[] {
+    return this.logs.slice();
+  }
+
+  private seedLogs(): void {
+    const at = (offsetSec: number) => new Date(this.bootedAt + offsetSec * 1000).toISOString();
+    const seed: [number, string, LogLevel, string][] = [
+      [2, 'kernel', 'info', 'Booting Linux on physical CPU 0x0000000000 [0x410fd083]'],
+      [5, 'kernel', 'info', 'brcmfmac: brcmf_fw_alloc_request: using brcm/brcmfmac43455-sdio for chip BCM4345/6'],
+      [9, 'systemd-networkd', 'info', 'wlan0: Link UP'],
+      [11, 'systemd-networkd', 'info', 'ap0: Link UP'],
+      [14, 'hostapd', 'info', 'ap0: interface state UNINITIALIZED->ENABLED'],
+      [14, 'hostapd', 'info', 'ap0: AP-ENABLED'],
+      [15, 'dnsmasq', 'info', 'started, version 2.90 cachesize 150'],
+      [15, 'dnsmasq-dhcp', 'info', 'DHCP, IP range 192.168.1.10 -- 192.168.1.200, lease time 12h'],
+      [16, 'wpa_supplicant', 'info', 'Successfully initialized wpa_supplicant'],
+      [18, 'rascal-device-manager', 'info', 'Rascal Device Manager listening on 192.168.1.1:80'],
+      [60, 'hostapd', 'info', 'ap0: STA 3c:22:fb:4e:10:aa IEEE 802.11: associated'],
+      [61, 'dnsmasq-dhcp', 'info', 'DHCPACK(ap0) 192.168.1.23 3c:22:fb:4e:10:aa iPhone'],
+      [330, 'hostapd', 'info', 'ap0: STA a8:5e:45:91:0c:3d IEEE 802.11: associated'],
+      [331, 'dnsmasq-dhcp', 'info', 'DHCPACK(ap0) 192.168.1.57 a8:5e:45:91:0c:3d DESKTOP-7Q2LM9K'],
+      [1500, 'kernel', 'warn', 'brcmfmac: brcmf_cfg80211_escan: Connecting: status (3)'],
+      [1230, 'hostapd', 'info', 'ap0: STA da:a1:19:6f:2e:81 IEEE 802.11: associated'],
+      [1231, 'dnsmasq-dhcp', 'warn', 'DHCPACK(ap0) 192.168.1.112 da:a1:19:6f:2e:81 (no hostname)'],
+    ];
+    for (const [offset, source, level, message] of seed.sort((a, b) => a[0] - b[0])) {
+      this.logs.push({ id: `mock-${++this.logSeq}`, timestamp: at(offset), level, source, message });
+    }
+  }
+}

@@ -1,0 +1,448 @@
+/**
+ * Data transfer objects shared between the server and the client.
+ *
+ * Rule: nothing in here may ever carry a Wi-Fi password, PSK, password hash or
+ * session secret. Response DTOs are built explicitly by mappers on the server.
+ */
+
+// ---------------------------------------------------------------------------
+// App / meta
+// ---------------------------------------------------------------------------
+
+export type DeviceMode = 'mock' | 'linux';
+
+export interface ModuleInfoDto {
+  id: string;
+  name: string;
+  enabled: boolean;
+}
+
+export interface AppMetaDto {
+  name: string;
+  version: string;
+  deviceMode: DeviceMode;
+  systemChangesEnabled: boolean;
+  modules: ModuleInfoDto[];
+  serverTime: string;
+}
+
+export interface HealthDto {
+  status: 'ok';
+  uptimeSeconds: number;
+  serverTime: string;
+}
+
+// ---------------------------------------------------------------------------
+// Auth
+// ---------------------------------------------------------------------------
+
+export interface UserDto {
+  id: number;
+  username: string;
+  mustChangePassword: boolean;
+  createdAt: string;
+  lastLoginAt: string | null;
+  passwordChangedAt: string | null;
+}
+
+export interface SessionInfoDto {
+  user: UserDto;
+  csrfToken: string;
+  expiresAt: string;
+  idleTimeoutSeconds: number;
+}
+
+export interface LoginRequest {
+  username: string;
+  password: string;
+}
+
+export interface ChangePasswordRequest {
+  currentPassword: string;
+  newPassword: string;
+}
+
+// ---------------------------------------------------------------------------
+// Wi-Fi
+// ---------------------------------------------------------------------------
+
+export type WifiBand = '2.4GHz' | '5GHz' | '6GHz';
+
+export type WifiSecurity =
+  | 'open'
+  | 'wep'
+  | 'wpa-psk'
+  | 'wpa2-psk'
+  | 'wpa-wpa2-psk'
+  | 'wpa2-wpa3'
+  | 'wpa3-sae'
+  | 'wpa2-enterprise';
+
+/**
+ * How connecting to a network affects the local access point.
+ * The device has a single radio running AP + STA, so both interfaces must share a channel.
+ *  - none:           same channel, no interruption
+ *  - channel-change: AP must move to another channel in the same band (brief AP restart)
+ *  - band-change:    AP must move to the other band (2.4 ⇄ 5 GHz); 2.4 GHz-only clients may lose the panel
+ *  - unsupported:    AP cannot operate on that channel (DFS / 6 GHz); not joinable in AP+STA mode
+ */
+export type ApChannelImpact = 'none' | 'channel-change' | 'band-change' | 'unsupported';
+
+export interface WifiNetworkDto {
+  /** Stable key for the list (BSSID). */
+  id: string;
+  ssid: string;
+  hidden: boolean;
+  bssid: string;
+  signalDbm: number;
+  signalQuality: number;
+  signalLevel: 0 | 1 | 2 | 3 | 4;
+  frequencyMhz: number;
+  channel: number;
+  band: WifiBand;
+  security: WifiSecurity;
+  secured: boolean;
+  /** False for networks the device cannot join (e.g. WPA2-Enterprise, WEP). */
+  supported: boolean;
+  connected: boolean;
+  saved: boolean;
+  savedNetworkId: number | null;
+  apChannelImpact: ApChannelImpact;
+}
+
+export interface WifiNetworksDto {
+  networks: WifiNetworkDto[];
+  scannedAt: string | null;
+  scanning: boolean;
+  activeScanOperationId: string | null;
+}
+
+export type InternetStatus = 'available' | 'unavailable' | 'unknown' | 'checking';
+
+export interface InternetStatusDto {
+  status: InternetStatus;
+  checkedAt: string | null;
+  latencyMs: number | null;
+}
+
+export type WifiLinkState = 'disconnected' | 'connecting' | 'connected';
+
+export interface WifiStatusDto {
+  interface: string;
+  macAddress: string | null;
+  state: WifiLinkState;
+  ssid: string | null;
+  bssid: string | null;
+  frequencyMhz: number | null;
+  channel: number | null;
+  band: WifiBand | null;
+  signalDbm: number | null;
+  signalQuality: number | null;
+  signalLevel: 0 | 1 | 2 | 3 | 4 | null;
+  security: WifiSecurity | null;
+  ipAddress: string | null;
+  prefixLength: number | null;
+  gateway: string | null;
+  dnsServers: string[];
+  linkSpeedMbps: number | null;
+  connectedSince: string | null;
+  savedNetworkId: number | null;
+  internet: InternetStatusDto;
+  activeOperationId: string | null;
+}
+
+export interface WifiConnectRequest {
+  ssid: string;
+  bssid?: string;
+  password?: string;
+  hidden?: boolean;
+  security?: WifiSecurity;
+  /** Connect using credentials of an already saved network. */
+  savedNetworkId?: number;
+  /** Persist the network after a successful connection (default: true). */
+  save?: boolean;
+  autoConnect?: boolean;
+}
+
+export type WifiConnectOutcome =
+  | 'internet_available'
+  | 'connected_without_internet'
+  | 'incorrect_password'
+  | 'network_unavailable'
+  | 'connection_failed'
+  | 'timeout';
+
+export interface WifiConnectResultDto {
+  outcome: WifiConnectOutcome;
+  ssid: string;
+  ipAddress: string | null;
+  savedNetworkId: number | null;
+  rolledBack: boolean;
+  restoredSsid: string | null;
+}
+
+export interface SavedNetworkDto {
+  id: number;
+  ssid: string;
+  security: WifiSecurity;
+  hidden: boolean;
+  autoConnect: boolean;
+  priority: number;
+  lastConnectedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+  inRange: boolean;
+  connected: boolean;
+  signalLevel: 0 | 1 | 2 | 3 | 4 | null;
+}
+
+export interface SavedNetworkUpdateRequest {
+  autoConnect?: boolean;
+  priority?: number;
+}
+
+// ---------------------------------------------------------------------------
+// Operations (long running tasks)
+// ---------------------------------------------------------------------------
+
+export type OperationType =
+  | 'wifi.scan'
+  | 'wifi.connect'
+  | 'wifi.disconnect'
+  | 'ap.config'
+  | 'system.reboot'
+  | 'system.shutdown';
+
+export type OperationStatus =
+  | 'pending'
+  | 'running'
+  | 'awaiting_confirmation'
+  | 'succeeded'
+  | 'failed'
+  | 'rolled_back'
+  | 'interrupted';
+
+export const TERMINAL_OPERATION_STATUSES: readonly OperationStatus[] = [
+  'succeeded',
+  'failed',
+  'rolled_back',
+  'interrupted',
+];
+
+export type WifiConnectStage =
+  | 'queued'
+  | 'backing_up'
+  | 'connecting'
+  | 'authenticating'
+  | 'obtaining_ip'
+  | 'aligning_channel'
+  | 'verifying_internet'
+  | 'connected'
+  | 'connected_no_internet'
+  | 'incorrect_password'
+  | 'network_unavailable'
+  | 'connection_failed'
+  | 'timeout'
+  | 'rolling_back';
+
+export interface OperationHistoryEntryDto {
+  stage: string;
+  at: string;
+  message?: string;
+}
+
+export interface OperationDto<TResult = unknown> {
+  id: string;
+  type: OperationType;
+  status: OperationStatus;
+  stage: string;
+  message: string | null;
+  errorCode: string | null;
+  history: OperationHistoryEntryDto[];
+  result: TResult | null;
+  deadlineAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+  finishedAt: string | null;
+}
+
+export interface OperationStartedDto {
+  operationId: string;
+}
+
+// ---------------------------------------------------------------------------
+// Access point
+// ---------------------------------------------------------------------------
+
+export type ApSecurity = 'open' | 'wpa2-psk' | 'wpa2-wpa3' | 'wpa3-sae';
+export type ApBand = '2.4GHz' | '5GHz';
+
+export interface AccessPointConfigDto {
+  interface: string;
+  ssid: string;
+  security: ApSecurity;
+  hasPassword: boolean;
+  ipAddress: string;
+  subnetMask: string;
+  dhcpStart: string;
+  dhcpEnd: string;
+  channel: number;
+  band: ApBand;
+  frequencyMhz: number;
+  countryCode: string;
+}
+
+export interface AccessPointConfigUpdateRequest {
+  ssid?: string;
+  password?: string;
+  security?: ApSecurity;
+  ipAddress?: string;
+  subnetMask?: string;
+  dhcpStart?: string;
+  dhcpEnd?: string;
+  channel?: number;
+  band?: ApBand;
+}
+
+export interface ApCapabilitiesDto {
+  canChangeSsid: boolean;
+  canChangePassword: boolean;
+  canChangeSecurity: boolean;
+  canChangeChannel: boolean;
+  canChangeNetwork: boolean;
+}
+
+export interface PendingApChangeDto {
+  operationId: string;
+  deadlineAt: string;
+  changedFields: string[];
+}
+
+export type AccessPointState = 'active' | 'inactive' | 'restarting' | 'error';
+
+export interface AccessPointStatusDto {
+  interface: string;
+  state: AccessPointState;
+  ssid: string;
+  channel: number;
+  frequencyMhz: number;
+  band: ApBand;
+  security: ApSecurity;
+  ipAddress: string;
+  macAddress: string | null;
+  clientCount: number;
+  uptimeSeconds: number | null;
+  /** True while the station interface pins the radio to its channel. */
+  channelLockedBySta: boolean;
+  capabilities: ApCapabilitiesDto;
+  pendingChange: PendingApChangeDto | null;
+}
+
+export interface ConnectedClientDto {
+  macAddress: string;
+  ipAddress: string | null;
+  hostname: string | null;
+  connectedSeconds: number | null;
+  lastSeenAt: string | null;
+  signalDbm: number | null;
+  rxBytes: number | null;
+  txBytes: number | null;
+  /** True when the station is associated right now (vs. only a DHCP lease). */
+  associated: boolean;
+}
+
+export interface ApConfigChangeResultDto {
+  operationId: string;
+  requiresConfirmation: boolean;
+  deadlineAt: string | null;
+  changedFields: string[];
+}
+
+// ---------------------------------------------------------------------------
+// System
+// ---------------------------------------------------------------------------
+
+export interface SystemInfoDto {
+  deviceName: string;
+  model: string;
+  os: string;
+  kernel: string;
+  architecture: string;
+  hostname: string;
+  serialNumber: string | null;
+  uptimeSeconds: number;
+  bootedAt: string;
+  appVersion: string;
+  nodeVersion: string;
+  deviceMode: DeviceMode;
+}
+
+export interface SystemResourcesDto {
+  cpu: {
+    usagePercent: number;
+    cores: number;
+    loadAverage: [number, number, number];
+    temperatureC: number | null;
+    frequencyMhz: number | null;
+  };
+  memory: {
+    totalBytes: number;
+    usedBytes: number;
+    availableBytes: number;
+    usagePercent: number;
+  };
+  disk: {
+    mount: string;
+    totalBytes: number;
+    usedBytes: number;
+    freeBytes: number;
+    usagePercent: number;
+  };
+  sampledAt: string;
+}
+
+export type ServiceState = 'active' | 'inactive' | 'failed' | 'activating' | 'deactivating' | 'unknown';
+
+export interface ServiceStatusDto {
+  name: string;
+  displayName: string;
+  description: string;
+  state: ServiceState;
+  subState: string | null;
+  enabled: boolean | null;
+  since: string | null;
+  critical: boolean;
+}
+
+export type LogLevel = 'debug' | 'info' | 'warn' | 'error';
+
+export interface LogEntryDto {
+  id: string;
+  timestamp: string;
+  level: LogLevel;
+  source: string;
+  message: string;
+}
+
+export interface LogsDto {
+  entries: LogEntryDto[];
+  sources: string[];
+}
+
+export interface PowerActionResultDto {
+  operationId: string;
+  simulated: boolean;
+  scheduledAt: string;
+}
+
+// ---------------------------------------------------------------------------
+// Dashboard
+// ---------------------------------------------------------------------------
+
+export interface DashboardSummaryDto {
+  info: SystemInfoDto;
+  resources: SystemResourcesDto;
+  wifi: WifiStatusDto;
+  accessPoint: AccessPointStatusDto;
+  services: ServiceStatusDto[];
+}

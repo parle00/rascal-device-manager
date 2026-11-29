@@ -1,0 +1,16 @@
+# /etc/rascal-device-manager/helper.conf  (root:root 0644)
+# Read by the privileged helper. Only KEY=VALUE lines are parsed; nothing is executed.
+
+# Master switch for every mutating helper command. Keep false until the network
+# integration has been validated manually (see deploy/network-integration.md).
+# Must be enabled together with LINUX_ALLOW_SYSTEM_CHANGES=true in rascal.env.
+ALLOW_CHANGES=false
+
+WIFI_IF=wlan0
+AP_IF=ap0
+AP_SERVICE=rascal-ap.service
+DHCP_SERVICE=rascal-dhcp.service
+
+# Managed copies edited by the helper (must live in /etc/rascal-device-manager/).
+HOSTAPD_CONF=/etc/rascal-device-manager/hostapd-ap0.conf
+DNSMASQ_CONF=/etc/rascal-device-manager/dnsmasq-ap0.conf

@@ -1,0 +1,80 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  :root {
+    --c-bg: 245 246 248;
+    --c-surface: 255 255 255;
+    --c-surface-2: 241 243 246;
+    --c-border: 224 228 234;
+    --c-fg: 17 22 30;
+    --c-muted: 92 101 115;
+    --c-subtle: 140 148 160;
+    --c-accent: 26 109 255;
+    --c-accent-fg: 255 255 255;
+    --c-success: 22 163 74;
+    --c-warning: 217 119 6;
+    --c-danger: 220 38 38;
+    --c-info: 2 132 199;
+  }
+  .dark {
+    --c-bg: 12 14 18;
+    --c-surface: 19 22 28;
+    --c-surface-2: 26 30 37;
+    --c-border: 38 43 52;
+    --c-fg: 230 233 238;
+    --c-muted: 152 161 174;
+    --c-subtle: 106 115 128;
+    --c-accent: 64 137 255;
+    --c-accent-fg: 255 255 255;
+    --c-success: 52 199 110;
+    --c-warning: 245 166 35;
+    --c-danger: 245 85 85;
+    --c-info: 56 189 248;
+  }
+
+  html {
+    -webkit-text-size-adjust: 100%;
+    -webkit-tap-highlight-color: transparent;
+  }
+  body {
+    @apply bg-bg font-sans text-sm text-fg antialiased;
+  }
+  ::selection {
+    background: rgb(var(--c-accent) / 0.3);
+  }
+  :focus-visible {
+    outline: 2px solid rgb(var(--c-accent));
+    outline-offset: 2px;
+  }
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: rgb(var(--c-border)) transparent;
+  }
+}
+
+@layer components {
+  .card {
+    @apply rounded-xl border border-border bg-surface shadow-card;
+  }
+  .label {
+    @apply text-2xs font-medium uppercase tracking-wider text-subtle;
+  }
+  .input {
+    @apply h-9 w-full rounded-lg border border-border bg-surface-2/60 px-3 text-sm text-fg placeholder:text-subtle
+      transition-colors focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/25 disabled:cursor-not-allowed disabled:opacity-60;
+  }
+  .mono {
+    @apply font-mono text-[0.8125rem];
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}

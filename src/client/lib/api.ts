@@ -1,0 +1,107 @@
+import { CSRF_HEADER, type ApiResponse, type ErrorCode } from '@shared/api';
+
+export class ApiError extends Error {
+  constructor(
+    public readonly status: number,
+    public readonly code: ErrorCode | 'NETWORK_ERROR',
+    message: string,
+    public readonly details?: unknown,
+  ) {
+    super(message);
+    this.name = 'ApiError';
+  }
+
+  /** Field-level validation messages, keyed by path. */
+  fieldErrors(): Record<string, string> {
+    const out: Record<string, string> = {};
+    if (Array.isArray(this.details)) {
+      for (const d of this.details as { path?: string; message?: string }[]) {
+        if (d.path && d.message && !out[d.path]) out[d.path] = d.message;
+      }
+    }
+    return out;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Tiny external stores (no state library needed)
+// ---------------------------------------------------------------------------
+
+let csrfToken: string | null = null;
+export const setCsrfToken = (token: string | null) => {
+  csrfToken = token;
+};
+
+type Listener = () => void;
+let connectionLost = false;
+const connectionListeners = new Set<Listener>();
+
+export const connectionStore = {
+  get: () => connectionLost,
+  subscribe: (l: Listener) => {
+    connectionListeners.add(l);
+    return () => connectionListeners.delete(l);
+  },
+  set(value: boolean) {
+    if (connectionLost === value) return;
+    connectionLost = value;
+    connectionListeners.forEach((l) => l());
+  },
+};
+
+let unauthorizedHandler: ((code: ErrorCode) => void) | null = null;
+export const onAuthError = (handler: (code: ErrorCode) => void) => {
+  unauthorizedHandler = handler;
+};
+
+// ---------------------------------------------------------------------------
+
+async function request<T>(method: string, url: string, body?: unknown, signal?: AbortSignal): Promise<T> {
+  const headers: Record<string, string> = { Accept: 'application/json' };
+  if (body !== undefined) headers['Content-Type'] = 'application/json';
+  if (method !== 'GET' && csrfToken) headers[CSRF_HEADER] = csrfToken;
+
+  let res: Response;
+  try {
+    res = await fetch(`/api${url}`, {
+      method,
+      headers,
+      body: body === undefined ? undefined : JSON.stringify(body),
+      credentials: 'same-origin',
+      signal,
+    });
+  } catch (err) {
+    if ((err as Error).name === 'AbortError') throw err;
+    // The device may be briefly unreachable (e.g. AP channel change). Surface it globally.
+    connectionStore.set(true);
+    throw new ApiError(0, 'NETWORK_ERROR', 'The device is not reachable. Check that you are still connected to its Wi-Fi.');
+  }
+  connectionStore.set(false);
+
+  let json: ApiResponse<T> | null = null;
+  try {
+    json = (await res.json()) as ApiResponse<T>;
+  } catch {
+    /* non-JSON response */
+  }
+  if (json && json.success) return json.data;
+
+  const error = json && !json.success ? json.error : { code: 'INTERNAL_ERROR' as const, message: `Request failed (${res.status})` };
+  if ((error.code === 'UNAUTHORIZED' || error.code === 'PASSWORD_CHANGE_REQUIRED') && !url.startsWith('/auth/login')) {
+    unauthorizedHandler?.(error.code);
+  }
+  throw new ApiError(res.status, error.code, error.message, error.details);
+}
+
+export const api = {
+  get: <T>(url: string, signal?: AbortSignal) => request<T>('GET', url, undefined, signal),
+  post: <T>(url: string, body?: unknown) => request<T>('POST', url, body ?? {}),
+  patch: <T>(url: string, body: unknown) => request<T>('PATCH', url, body),
+  delete: <T>(url: string) => request<T>('DELETE', url),
+};
+
+export function errorMessage(err: unknown): string {
+  if (err instanceof ApiError) return err.message;
+  if (err instanceof Error) return err.message;
+  return 'Something went wrong';
+}

@@ -1,0 +1,346 @@
+/**
+ * Pure parsers for the output of Linux networking tools.
+ * They have no side effects and are covered by unit tests (tests/server/parsers.test.ts),
+ * so behaviour can be validated without a Raspberry Pi.
+ */
+import type { LogEntryDto, LogLevel, ServiceState, WifiSecurity } from '@shared/types';
+import type { WifiScanResult } from '../../interfaces';
+
+// ---------------------------------------------------------------------------
+// wpa_cli
+// ---------------------------------------------------------------------------
+
+/** Decodes wpa_supplicant's printf_encode() escaping (\xNN, \\, \", \n, \r, \t, \e). */
+export function decodeWpaString(value: string): string {
+  const bytes: number[] = [];
+  for (let i = 0; i < value.length; i++) {
+    const ch = value[i]!;
+    if (ch === '\\' && i + 1 < value.length) {
+      const next = value[i + 1]!;
+      if (next === 'x' && /^[0-9a-fA-F]{2}$/.test(value.slice(i + 2, i + 4))) {
+        bytes.push(parseInt(value.slice(i + 2, i + 4), 16));
+        i += 3;
+        continue;
+      }
+      const map: Record<string, number> = { '\\': 0x5c, '"': 0x22, n: 0x0a, r: 0x0d, t: 0x09, e: 0x1b };
+      if (next in map) {
+        bytes.push(map[next]!);
+        i += 1;
+        continue;
+      }
+    }
+    bytes.push(...new TextEncoder().encode(ch));
+  }
+  return new TextDecoder('utf-8', { fatal: false }).decode(new Uint8Array(bytes));
+}
+
+export function securityFromFlags(flags: string): WifiSecurity {
+  const f = flags.toUpperCase();
+  if (/EAP/.test(f)) return 'wpa2-enterprise';
+  const sae = /SAE/.test(f);
+  const wpa2psk = /(WPA2|RSN)-[^\]]*PSK/.test(f);
+  const wpa1psk = /\[WPA-[^\]]*PSK/.test(f);
+  if (sae && wpa2psk) return 'wpa2-wpa3';
+  if (sae) return 'wpa3-sae';
+  if (wpa2psk && wpa1psk) return 'wpa-wpa2-psk';
+  if (wpa2psk) return 'wpa2-psk';
+  if (wpa1psk) return 'wpa-psk';
+  if (/WEP/.test(f)) return 'wep';
+  return 'open';
+}
+
+/** Parses `wpa_cli scan_results`. */
+export function parseWpaScanResults(output: string): WifiScanResult[] {
+  const results: WifiScanResult[] = [];
+  for (const line of output.split('\n')) {
+    if (!line.trim() || line.startsWith('bssid /') || line.startsWith('Selected interface')) continue;
+    const parts = line.split('\t');
+    if (parts.length < 4) continue;
+    const [bssid, freq, signal, flags, ...ssidParts] = parts;
+    if (!/^[0-9a-f]{2}(:[0-9a-f]{2}){5}$/i.test(bssid!)) continue;
+    results.push({
+      bssid: bssid!.toLowerCase(),
+      frequencyMhz: Number(freq),
+      signalDbm: Number(signal),
+      security: securityFromFlags(flags ?? ''),
+      ssid: decodeWpaString(ssidParts.join('\t')),
+    });
+  }
+  return results;
+}
+
+/** Parses key=value output such as `wpa_cli status` or `hostapd_cli status`. */
+export function parseKeyValue(output: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const line of output.split('\n')) {
+    const idx = line.indexOf('=');
+    if (idx <= 0) continue;
+    out[line.slice(0, idx).trim()] = line.slice(idx + 1).trim();
+  }
+  return out;
+}
+
+export interface WpaListedNetwork {
+  id: number;
+  ssid: string;
+  bssid: string;
+  flags: string[];
+}
+
+/** Parses `wpa_cli list_networks`. */
+export function parseWpaListNetworks(output: string): WpaListedNetwork[] {
+  const list: WpaListedNetwork[] = [];
+  for (const line of output.split('\n')) {
+    if (!line.trim() || line.startsWith('network id') || line.startsWith('Selected interface')) continue;
+    const [id, ssid, bssid, flags] = line.split('\t');
+    if (id === undefined || !/^\d+$/.test(id)) continue;
+    list.push({
+      id: Number(id),
+      ssid: decodeWpaString(ssid ?? ''),
+      bssid: bssid ?? 'any',
+      flags: (flags ?? '').match(/\[[^\]]+\]/g)?.map((f) => f.slice(1, -1)) ?? [],
+    });
+  }
+  return list;
+}
+
+// ---------------------------------------------------------------------------
+// iw
+// ---------------------------------------------------------------------------
+
+export interface IwStation {
+  macAddress: string;
+  inactiveMs: number | null;
+  rxBytes: number | null;
+  txBytes: number | null;
+  signalDbm: number | null;
+  connectedSeconds: number | null;
+}
+
+/** Parses `iw dev ap0 station dump`. */
+export function parseIwStationDump(output: string): IwStation[] {
+  const stations: IwStation[] = [];
+  let current: IwStation | null = null;
+  for (const raw of output.split('\n')) {
+    const header = raw.match(/^Station ([0-9a-f:]{17})/i);
+    if (header) {
+      current = { macAddress: header[1]!.toLowerCase(), inactiveMs: null, rxBytes: null, txBytes: null, signalDbm: null, connectedSeconds: null };
+      stations.push(current);
+      continue;
+    }
+    if (!current) continue;
+    const [key, value] = raw.split(':').map((s) => s.trim());
+    if (!key || value === undefined) continue;
+    const num = parseInt(value, 10);
+    if (Number.isNaN(num)) continue;
+    if (key === 'inactive time') current.inactiveMs = num;
+    else if (key === 'rx bytes') current.rxBytes = num;
+    else if (key === 'tx bytes') current.txBytes = num;
+    else if (key === 'signal') current.signalDbm = num;
+    else if (key === 'connected time') current.connectedSeconds = num;
+  }
+  return stations;
+}
+
+export interface IwLink {
+  connected: boolean;
+  bssid: string | null;
+  ssid: string | null;
+  frequencyMhz: number | null;
+  signalDbm: number | null;
+  txBitrateMbps: number | null;
+}
+
+/** Parses `iw dev wlan0 link`. */
+export function parseIwLink(output: string): IwLink {
+  const bssid = output.match(/Connected to ([0-9a-f:]{17})/i)?.[1]?.toLowerCase() ?? null;
+  const num = (re: RegExp) => {
+    const m = output.match(re)?.[1];
+    return m === undefined ? null : Number(m);
+  };
+  return {
+    connected: !!bssid,
+    bssid,
+    ssid: output.match(/^\s*SSID: (.*)$/m)?.[1] ?? null,
+    frequencyMhz: num(/freq: (\d+(?:\.\d+)?)/),
+    signalDbm: num(/signal: (-?\d+) dBm/),
+    txBitrateMbps: num(/tx bitrate: (\d+(?:\.\d+)?) MBit\/s/),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// dnsmasq / hostapd
+// ---------------------------------------------------------------------------
+
+export interface DhcpLease {
+  expiresAt: string | null;
+  macAddress: string;
+  ipAddress: string;
+  hostname: string | null;
+}
+
+/** Parses /var/lib/misc/dnsmasq.leases: "<expiry> <mac> <ip> <hostname|*> <client-id|*>". */
+export function parseDnsmasqLeases(content: string): DhcpLease[] {
+  return content
+    .split('\n')
+    .map((l) => l.trim().split(/\s+/))
+    .filter((p) => p.length >= 4 && /^[0-9a-f:]{17}$/i.test(p[1]!))
+    .map(([expiry, mac, ip, host]) => ({
+      expiresAt: expiry === '0' ? null : new Date(Number(expiry) * 1000).toISOString(),
+      macAddress: mac!.toLowerCase(),
+      ipAddress: ip!,
+      hostname: host && host !== '*' ? host : null,
+    }));
+}
+
+/** Parses hostapd.conf style files (key=value, # comments). */
+export function parseConfigFile(content: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const raw of content.split('\n')) {
+    const line = raw.trim();
+    if (!line || line.startsWith('#')) continue;
+    const idx = line.indexOf('=');
+    if (idx <= 0) continue;
+    out[line.slice(0, idx).trim()] = line.slice(idx + 1).trim();
+  }
+  return out;
+}
+
+/** Reads the SSID from hostapd config (`ssid=` or hex/quoted `ssid2=`). */
+export function hostapdSsid(conf: Record<string, string>): string {
+  const ssid2 = conf.ssid2;
+  if (ssid2) {
+    if (ssid2.startsWith('"') && ssid2.endsWith('"')) return ssid2.slice(1, -1);
+    if (ssid2.startsWith('P"')) return decodeWpaString(ssid2.slice(2, -1));
+    if (/^[0-9a-fA-F]+$/.test(ssid2)) return Buffer.from(ssid2, 'hex').toString('utf8');
+  }
+  return conf.ssid ?? '';
+}
+
+/** dnsmasq "dhcp-range=[tag,]start,end[,mask][,lease]" */
+export function parseDhcpRange(value: string | undefined): { start: string; end: string; mask: string | null } | null {
+  if (!value) return null;
+  const ips = value.split(',').filter((p) => /^\d+\.\d+\.\d+\.\d+$/.test(p.trim()));
+  if (ips.length < 2) return null;
+  return { start: ips[0]!.trim(), end: ips[1]!.trim(), mask: ips[2]?.trim() ?? null };
+}
+
+// ---------------------------------------------------------------------------
+// /proc and systemd
+// ---------------------------------------------------------------------------
+
+export interface CpuTimes {
+  idle: number;
+  total: number;
+}
+
+export function parseProcStat(content: string): CpuTimes | null {
+  const line = content.split('\n').find((l) => l.startsWith('cpu '));
+  if (!line) return null;
+  const values = line.trim().split(/\s+/).slice(1).map(Number);
+  const idle = (values[3] ?? 0) + (values[4] ?? 0);
+  const total = values.reduce((a, b) => a + b, 0);
+  return { idle, total };
+}
+
+export function cpuUsageBetween(a: CpuTimes, b: CpuTimes): number {
+  const total = b.total - a.total;
+  if (total <= 0) return 0;
+  return Math.round((1 - (b.idle - a.idle) / total) * 1000) / 10;
+}
+
+export function parseMeminfo(content: string): { totalBytes: number; availableBytes: number } {
+  const kb = (key: string) => Number(content.match(new RegExp(`^${key}:\\s+(\\d+)`, 'm'))?.[1] ?? 0) * 1024;
+  return { totalBytes: kb('MemTotal'), availableBytes: kb('MemAvailable') };
+}
+
+export function parseSystemctlShow(output: string): {
+  state: ServiceState;
+  subState: string | null;
+  enabled: boolean | null;
+  since: string | null;
+  description: string | null;
+} {
+  const kv = parseKeyValue(output);
+  const known: ServiceState[] = ['active', 'inactive', 'failed', 'activating', 'deactivating'];
+  const state = known.includes(kv.ActiveState as ServiceState) ? (kv.ActiveState as ServiceState) : 'unknown';
+  const sinceRaw = kv.ActiveEnterTimestamp;
+  const since = sinceRaw && sinceRaw !== 'n/a' && !Number.isNaN(Date.parse(sinceRaw)) ? new Date(sinceRaw).toISOString() : null;
+  return {
+    state,
+    subState: kv.SubState || null,
+    enabled: kv.UnitFileState ? kv.UnitFileState === 'enabled' : null,
+    since,
+    description: kv.Description || null,
+  };
+}
+
+const PRIORITY_LEVEL: LogLevel[] = ['error', 'error', 'error', 'error', 'warn', 'info', 'info', 'debug'];
+
+/** Parses `journalctl -o json` (one JSON object per line). */
+export function parseJournalJson(output: string): LogEntryDto[] {
+  const entries: LogEntryDto[] = [];
+  for (const line of output.split('\n')) {
+    if (!line.trim()) continue;
+    try {
+      const obj = JSON.parse(line) as Record<string, unknown>;
+      const rawMessage = obj.MESSAGE;
+      const message = Array.isArray(rawMessage) ? Buffer.from(rawMessage as number[]).toString('utf8') : String(rawMessage ?? '');
+      const micros = Number(obj.__REALTIME_TIMESTAMP ?? 0);
+      entries.push({
+        id: String(obj.__CURSOR ?? `${micros}-${entries.length}`),
+        timestamp: new Date(Math.floor(micros / 1000)).toISOString(),
+        level: PRIORITY_LEVEL[Number(obj.PRIORITY ?? 6)] ?? 'info',
+        source: String(obj.SYSLOG_IDENTIFIER ?? obj._SYSTEMD_UNIT ?? 'system'),
+        message,
+      });
+    } catch {
+      /* skip malformed line */
+    }
+  }
+  return entries;
+}
+
+export interface IpAddrInfo {
+  macAddress: string | null;
+  ipv4: string | null;
+  prefixLength: number | null;
+  operState: string | null;
+}
+
+/** Parses `ip -j addr show dev <if>`. */
+export function parseIpAddrJson(output: string): IpAddrInfo {
+  try {
+    const list = JSON.parse(output) as {
+      address?: string;
+      operstate?: string;
+      addr_info?: { family: string; local: string; prefixlen: number }[];
+    }[];
+    const dev = list[0];
+    const v4 = dev?.addr_info?.find((a) => a.family === 'inet');
+    return { macAddress: dev?.address ?? null, ipv4: v4?.local ?? null, prefixLength: v4?.prefixlen ?? null, operState: dev?.operstate ?? null };
+  } catch {
+    return { macAddress: null, ipv4: null, prefixLength: null, operState: null };
+  }
+}
+
+/** Parses `ip -j route show default dev <if>`. */
+export function parseDefaultGateway(output: string): string | null {
+  try {
+    const routes = JSON.parse(output) as { dst?: string; gateway?: string }[];
+    return routes.find((r) => r.dst === 'default' && r.gateway)?.gateway ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/** Parses `resolvectl dns <if>` → "Link 3 (wlan0): 192.168.0.1 1.1.1.1". */
+export function parseResolvectlDns(output: string): string[] {
+  const idx = output.indexOf(':');
+  if (idx < 0) return [];
+  return output
+    .slice(idx + 1)
+    .trim()
+    .split(/\s+/)
+    .filter((s) => /^\d+\.\d+\.\d+\.\d+$/.test(s));
+}

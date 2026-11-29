@@ -1,0 +1,19 @@
+import { Router } from 'express';
+import type { AppContainer } from '../container';
+import { WifiController } from '../controllers/WifiController';
+import { validate } from '../middleware';
+import { connectSchema, idParam, savedNetworkPatchSchema } from '../validators';
+
+export function wifiRoutes(c: AppContainer): Router {
+  const ctl = new WifiController(c.services.wifi);
+  const r = Router();
+  r.get('/status', ctl.status);
+  r.get('/networks', ctl.networks);
+  r.post('/scan', ctl.scan);
+  r.post('/connect', validate('body', connectSchema), ctl.connect);
+  r.post('/disconnect', ctl.disconnect);
+  r.get('/saved', ctl.saved);
+  r.patch('/saved/:id', validate('params', idParam), validate('body', savedNetworkPatchSchema), ctl.updateSaved);
+  r.delete('/saved/:id', validate('params', idParam), ctl.forgetSaved);
+  return r;
+}
