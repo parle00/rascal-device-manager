@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { AccessPointConfigDto, OperationDto } from '../../src/shared/types';
-import { deriveSteps } from '../../src/client/features/wifi/ConnectionProgress';
+import { deriveRollbackSteps, deriveSteps } from '../../src/client/features/wifi/ConnectionProgress';
 import { passwordStrength } from '../../src/client/features/settings/ChangePasswordForm';
 import { validateApForm } from '../../src/client/features/access-point/AccessPointPage';
 import { formatBytes, formatDuration, secondsUntil } from '../../src/client/lib/format';
@@ -22,20 +22,48 @@ const op = (status: OperationDto['status'], stage: string, stages: string[]): Op
 
 describe('connection progress steps', () => {
   it('marks the active step while connecting', () => {
-    const steps = deriveSteps(op('running', 'authenticating', ['queued', 'backing_up', 'connecting', 'authenticating']), true);
-    expect(steps.map((s) => `${s.stage}:${s.state}`)).toEqual(['connecting:done', 'authenticating:active', 'obtaining_ip:pending', 'verifying_internet:pending']);
+    const steps = deriveSteps(op('running', 'authenticating', ['queued', 'backing_up', 'disconnecting', 'connecting', 'authenticating']), true);
+    expect(steps.map((s) => `${s.stage}:${s.state}`)).toEqual([
+      'disconnecting:done',
+      'connecting:done',
+      'authenticating:active',
+      'obtaining_ip:pending',
+      'verifying_connection:pending',
+      'verifying_internet:pending',
+      'committing:pending',
+    ]);
   });
 
-  it('marks the failing step on incorrect password', () => {
-    const steps = deriveSteps(op('failed', 'incorrect_password', ['queued', 'connecting', 'authenticating', 'incorrect_password', 'rolling_back', 'incorrect_password']), true);
-    expect(steps.find((s) => s.stage === 'authenticating')?.state).toBe('failed');
-    expect(steps.find((s) => s.stage === 'obtaining_ip')?.state).toBe('pending');
+  it('announces the AP channel steps before they happen when a channel change is expected', () => {
+    const steps = deriveSteps(op('running', 'disconnecting', ['queued', 'backing_up', 'disconnecting']), true, true);
+    expect(steps.slice(0, 3).map((s) => `${s.stage}:${s.state}`)).toEqual(['disconnecting:active', 'aligning_channel:pending', 'verifying_ap:pending']);
   });
 
-  it('shows channel alignment and skips authentication for open networks', () => {
-    const steps = deriveSteps(op('succeeded', 'connected_no_internet', ['queued', 'aligning_channel', 'connecting', 'obtaining_ip', 'verifying_internet', 'connected_no_internet']), false);
-    expect(steps.map((s) => s.stage)).toEqual(['aligning_channel', 'connecting', 'obtaining_ip', 'verifying_internet']);
+  it('marks the failing step on incorrect password, also while the rollback runs', () => {
+    const history = ['queued', 'disconnecting', 'connecting', 'authenticating', 'incorrect_password', 'rolling_back', 'restoring_wifi'];
+    const running = deriveSteps(op('running', 'restoring_wifi', history), true);
+    expect(running.find((s) => s.stage === 'authenticating')?.state).toBe('failed');
+    const done = deriveSteps(op('failed', 'incorrect_password', [...history, 'verifying_rollback', 'incorrect_password']), true);
+    expect(done.find((s) => s.stage === 'authenticating')?.state).toBe('failed');
+    expect(done.find((s) => s.stage === 'obtaining_ip')?.state).toBe('pending');
+  });
+
+  it('shows the AP steps and skips authentication for open networks', () => {
+    const steps = deriveSteps(
+      op('succeeded', 'connected_no_internet', ['queued', 'disconnecting', 'aligning_channel', 'verifying_ap', 'connecting', 'obtaining_ip', 'verifying_connection', 'verifying_internet', 'committing', 'connected_no_internet']),
+      false,
+    );
+    expect(steps.map((s) => s.stage)).toEqual(['disconnecting', 'aligning_channel', 'verifying_ap', 'connecting', 'obtaining_ip', 'verifying_connection', 'verifying_internet', 'committing']);
     expect(steps.every((s) => s.state === 'done')).toBe(true);
+  });
+
+  it('marks the last rollback step as failed when the rollback was not verified', () => {
+    const failed = { ...op('failed', 'incorrect_password', ['connecting', 'incorrect_password', 'rolling_back', 'restoring_wifi', 'verifying_rollback', 'guard_rollback', 'incorrect_password']) };
+    failed.result = { rollbackVerified: false } as never;
+    const rb = deriveRollbackSteps(failed as never);
+    expect(rb.map((s) => `${s.stage}:${s.state}`)).toEqual(['rolling_back:done', 'restoring_wifi:done', 'verifying_rollback:done', 'guard_rollback:failed']);
+    failed.result = { rollbackVerified: true } as never;
+    expect(deriveRollbackSteps(failed as never).every((s) => s.state === 'done')).toBe(true);
   });
 });
 

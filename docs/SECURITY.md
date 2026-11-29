@@ -40,7 +40,10 @@ Ek başlıklar (helmet): katı CSP (`default-src 'self'`, harici kaynak yok, `fr
 * Node.js uygulaması root olarak çalışmaz (root ile başlatılırsa uyarı verir).
 * Tüm süreç başlatma `CommandRunner` üzerinden yapılır: `spawn` + `shell: false`, mutlak yollu binary allowlist'i, her argüman için katı karakter seti (`[A-Za-z0-9_.:@/=+,-]`). Kullanıcı verisi hiçbir zaman komut satırına birleştirilmez.
 * SSID'ler hex olarak, şifreler stdin ile iletilir (`ps` çıktısında görünmez).
-* Ayrıcalıklı işlemler yalnızca `rascal-helper` üzerinden; helper argümanları **bağımsız olarak** yeniden doğrular, arayüz/servis adlarını ve dosya yollarını çağırandan almaz, yedekleri root'a ait ayrı bir dizinde tutar (symlink saldırısına karşı).
+* Ayrıcalıklı işlemler yalnızca `rascal-helper` üzerinden; helper argümanları **bağımsız olarak** yeniden doğrular, arayüz/servis adlarını ve dosya yollarını çağırandan almaz, yedekleri root'a ait ayrı bir dizinde tutar (symlink saldırısına karşı). Hiçbir helper komutu bir Wi-Fi şifresini geri okuyamaz.
+* sudoers kuralı tek satırdır (`rascal ALL=(root) NOPASSWD: …/rascal-helper`); sudo-rs'in desteklemediği `!requiretty` gibi ayarlar kullanılmaz.
+* Kanal override'ı, transaction ve varsayılan kanal dosyaları root'a aittir ve okunmadan önce sahiplik/izin kontrolünden geçer (`rascal_trusted_file`); panel kullanıcısı bunları sahteleyemez.
+* `PrivateTmp=false` zorunludur (`wpa_cli`/`hostapd_cli` yanıt soketleri). `/tmp` paylaşımlı olduğu için diğer sandbox kısıtları (`ProtectSystem=strict`, `ProtectHome`, kernel korumaları, adres ailesi kısıtı) korunmuştur.
 * Mock Mode'da `CommandRunner` hiç yüklenmez; Linux Mode'da mutasyonlar iki ayrı anahtarla kapalıdır (`LINUX_ALLOW_SYSTEM_CHANGES`, `ALLOW_CHANGES`).
 
 ## 5. Ağ seviyesi

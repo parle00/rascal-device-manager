@@ -1,17 +1,17 @@
-import type { ApBand, ApCapabilitiesDto, ConnectedClientDto } from '@shared/types';
-import { ipToInt, intToIp } from '@shared/network';
+import type { ApBand, ApCapabilitiesDto, ApHealthDto, ConnectedClientDto } from '@shared/types';
+import { ipToInt, intToIp, channelToFrequency } from '@shared/network';
 import type { ApConfig } from '../../models';
 import { randomToken } from '../../utils/crypto';
 import { nowIso } from '../../utils/time';
-import type { ApBackup, ApRuntimeStatus, IAccessPointProvider } from '../interfaces';
+import type { ApBackup, ApRuntimeStatus, IAccessPointProvider, SetChannelOptions } from '../interfaces';
 import { MOCK_CLIENTS, type MockEnvironment } from './MockEnvironment';
 
-/** Simulates hostapd (ap0) + dnsmasq. Configuration changes are persisted in SQLite only. */
+/** Simulates hostapd (ap0) + rascal-ap-setup/ready scripts + dnsmasq. Never touches the host. */
 export class MockAccessPointProvider implements IAccessPointProvider {
   readonly interfaceName: string;
 
   constructor(
-    private readonly env: MockEnvironment,
+    readonly env: MockEnvironment,
     interfaceName: string,
   ) {
     this.interfaceName = interfaceName;
@@ -30,19 +30,43 @@ export class MockAccessPointProvider implements IAccessPointProvider {
   }
 
   async getStatus(): Promise<ApRuntimeStatus> {
-    const active = this.env.ap.state === 'active';
+    const ap = this.env.ap;
+    const active = ap.state === 'active';
     return {
-      state: this.env.ap.state,
+      state: active && (!ap.ipAssigned || !ap.dhcpActive) ? 'degraded' : ap.state,
       macAddress: 'dc:a6:32:4b:7e:92',
-      channel: this.env.ap.runtimeChannel,
-      frequencyMhz: this.env.apFrequency(),
-      uptimeSeconds: active ? Math.floor((Date.now() - this.env.ap.startedAt) / 1000) : null,
-      clientCount: active ? MOCK_CLIENTS.filter((c) => !c.stale).length : 0,
+      channel: ap.runtimeChannel,
+      band: ap.runtimeBand,
+      frequencyMhz: channelToFrequency(ap.runtimeChannel, ap.runtimeBand),
+      uptimeSeconds: active ? Math.floor((Date.now() - ap.startedAt) / 1000) : null,
+      clientCount: active && ap.ipAssigned ? MOCK_CLIENTS.filter((c) => !c.stale).length : 0,
+    };
+  }
+
+  async getHealth(): Promise<ApHealthDto> {
+    const ap = this.env.ap;
+    const serviceActive = ap.state === 'active' || ap.state === 'restarting';
+    const broadcasting = ap.state === 'active';
+    const issues: string[] = [];
+    if (!serviceActive) issues.push('AP service is not active');
+    if (!broadcasting) issues.push('hostapd is not broadcasting');
+    if (!ap.ipAssigned) issues.push(`${this.interfaceName} has no ${ap.config.ipAddress} address`);
+    if (!ap.dhcpActive) issues.push('DHCP service is not active');
+    return {
+      healthy: issues.length === 0,
+      serviceActive,
+      broadcasting,
+      ipAssigned: ap.ipAssigned,
+      dhcpActive: ap.dhcpActive,
+      hostapdChannel: broadcasting ? ap.runtimeChannel : null,
+      radioChannel: broadcasting ? ap.runtimeChannel : null,
+      issues,
+      checkedAt: nowIso(),
     };
   }
 
   async getClients(): Promise<ConnectedClientDto[]> {
-    if (this.env.ap.state !== 'active') return [];
+    if (this.env.ap.state !== 'active' || !this.env.ap.ipAssigned) return [];
     const { config, startedAt } = this.env.ap;
     const base = ipToInt(config.dhcpStart) & ipToInt(config.subnetMask);
     const now = Date.now();
@@ -72,43 +96,37 @@ export class MockAccessPointProvider implements IAccessPointProvider {
   async restore(backup: ApBackup): Promise<void> {
     const saved = this.env.loadSetting<ApConfig>(`mock.ap.backup.${backup.id}`);
     if (!saved) throw new Error(`Backup ${backup.id} not found`);
-    await this.restart('Restoring previous configuration');
     this.env.ap.config = saved;
-    this.env.ap.runtimeChannel = saved.channel;
     this.env.persistApConfig();
+    await this.env.restartAp('Restoring previous configuration', this.interfaceName);
     this.env.log('hostapd', 'warn', `${this.interfaceName}: configuration rolled back to backup ${backup.id}`);
   }
 
   async applyConfig(next: ApConfig, changedFields: string[]): Promise<void> {
     this.env.log('rascal-helper', 'info', `ap-update: changing ${changedFields.join(', ')} (simulated)`);
-    await this.restart('Applying new configuration');
+    // An explicit channel choice becomes the default channel used at boot without external Wi-Fi.
     this.env.ap.config = { ...next };
-    this.env.ap.runtimeChannel = next.channel;
     this.env.persistApConfig();
+    await this.env.restartAp('Applying new configuration', this.interfaceName);
   }
 
-  async setChannel(channel: number, band: ApBand): Promise<void> {
-    if (this.env.ap.runtimeChannel === channel && this.env.ap.config.band === band) return;
-    await this.restart(`Moving to channel ${channel} to follow the station interface`);
-    this.env.ap.config = { ...this.env.ap.config, channel, band };
-    this.env.ap.runtimeChannel = channel;
-    this.env.persistApConfig();
+  async setChannel(channel: number, band: ApBand, options: SetChannelOptions): Promise<void> {
+    if (options.override) {
+      this.env.ap.channelOverride = { channel, band, expiresAt: Date.now() + (options.ttlSeconds ?? 600) * 1000 };
+    }
+    this.env.mark(`ap:set-channel:${channel}`);
+    await this.env.restartAp(`Moving to channel ${channel} (${band})`, this.interfaceName);
+  }
+
+  async clearChannelOverride(): Promise<void> {
+    this.env.ap.channelOverride = null;
   }
 
   async ensureUp(): Promise<void> {
-    if (this.env.ap.state !== 'active') {
-      this.env.log('rascal-device-manager', 'warn', 'Local access point was down; restarting it to restore local access');
-      await this.restart('Restoring local access');
+    const h = await this.getHealth();
+    if (!h.healthy) {
+      this.env.log('rascal-device-manager', 'warn', `Local access point unhealthy (${h.issues.join('; ')}); restarting to restore local access`);
+      await this.env.restartAp('Restoring local access', this.interfaceName);
     }
-  }
-
-  private async restart(reason: string): Promise<void> {
-    this.env.log('hostapd', 'info', `${this.interfaceName}: ${reason}`);
-    this.env.log('hostapd', 'info', `${this.interfaceName}: AP-DISABLED`);
-    this.env.ap.state = 'restarting';
-    await this.env.delay(1800);
-    this.env.ap.state = 'active';
-    this.env.ap.startedAt = Date.now();
-    this.env.log('hostapd', 'info', `${this.interfaceName}: AP-ENABLED`);
   }
 }

@@ -4,6 +4,7 @@ import type { Logger } from '../utils/logger';
 import type { DeviceProviders } from './interfaces';
 import { MockAccessPointProvider } from './mock/MockAccessPointProvider';
 import { MockEnvironment } from './mock/MockEnvironment';
+import { MockNetworkGuard } from './mock/MockNetworkGuard';
 import { MockSystemProvider } from './mock/MockSystemProvider';
 import { MockWifiProvider } from './mock/MockWifiProvider';
 
@@ -16,11 +17,12 @@ export type { DeviceProviders } from './interfaces';
  */
 export async function createProviders(config: AppConfig, settings: SettingsRepository, logger: Logger): Promise<DeviceProviders> {
   if (config.deviceMode === 'linux') {
-    const [{ CommandRunner }, { LinuxWifiProvider }, { LinuxAccessPointProvider }, { LinuxSystemProvider }] = await Promise.all([
+    const [{ CommandRunner }, { LinuxWifiProvider }, { LinuxAccessPointProvider }, { LinuxSystemProvider }, { LinuxNetworkGuard }] = await Promise.all([
       import('../utils/commandRunner'),
       import('./linux/LinuxWifiProvider'),
       import('./linux/LinuxAccessPointProvider'),
       import('./linux/LinuxSystemProvider'),
+      import('./linux/LinuxNetworkGuard'),
     ]);
     const runner = new CommandRunner({ helperPath: config.linux.helperPath, useSudo: config.linux.useSudo, logger: logger.child('cmd') });
     logger.warn(
@@ -32,18 +34,23 @@ export async function createProviders(config: AppConfig, settings: SettingsRepos
       wifi: new LinuxWifiProvider(runner, config, logger.child('wifi')),
       accessPoint: new LinuxAccessPointProvider(runner, config, logger.child('ap')),
       system: new LinuxSystemProvider(runner, config, logger.child('system')),
+      guard: new LinuxNetworkGuard(runner, config, logger.child('guard')),
     };
   }
 
   const env = new MockEnvironment(config.mock.speed, settings);
   logger.info('DEVICE_MODE=mock — all device operations are simulated');
+  const wifi = new MockWifiProvider(env, config.network.wifiInterface);
+  const accessPoint = new MockAccessPointProvider(env, config.network.apInterface);
   return {
-    wifi: new MockWifiProvider(env, config.network.wifiInterface),
-    accessPoint: new MockAccessPointProvider(env, config.network.apInterface),
+    wifi,
+    accessPoint,
     system: new MockSystemProvider(env, {
       apService: config.network.apService,
       dhcpService: config.network.dhcpService,
+      wifiService: config.network.wifiService,
       wifiInterface: config.network.wifiInterface,
     }),
+    guard: new MockNetworkGuard(env, wifi, accessPoint),
   };
 }

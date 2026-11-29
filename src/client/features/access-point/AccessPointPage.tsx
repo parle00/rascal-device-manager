@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
-import { AlertTriangle, Lock, Radio, RotateCcw, Save, ShieldCheck } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, Lock, Radio, RotateCcw, Save, ShieldCheck, XCircle } from 'lucide-react';
 import type { AccessPointConfigDto, AccessPointConfigUpdateRequest, ApBand, ApSecurity } from '@shared/types';
 import { AP_CHANNELS_24, AP_CHANNELS_5, channelToFrequency, ipToInt, isValidIPv4, isValidSsid, isValidSubnetMask, isValidWpaPassphrase, sameSubnet } from '@shared/network';
 import { isTerminal, useApConfig, useApStatus, useOperation, useUpdateApConfig } from '@/hooks/queries';
@@ -150,9 +150,25 @@ export function AccessPointPage() {
           <CardHeader
             icon={<Radio className="h-4 w-4" />}
             title="Status"
-            actions={<Badge tone={s.state === 'active' ? 'success' : s.state === 'restarting' ? 'warning' : 'danger'} dot>{s.state === 'active' ? 'Broadcasting' : s.state === 'restarting' ? 'Restarting' : s.state}</Badge>}
+            actions={<Badge tone={s.state === 'active' ? 'success' : s.state === 'restarting' || s.state === 'degraded' ? 'warning' : 'danger'} dot>{s.state === 'active' ? 'Broadcasting' : s.state === 'restarting' ? 'Restarting' : s.state === 'degraded' ? 'Degraded' : s.state}</Badge>}
           />
-          <CardBody>
+          <CardBody className="space-y-4">
+            <ul className="grid grid-cols-2 gap-2 text-xs" aria-label="Access point health">
+              {[
+                ['Broadcasting', s.health.broadcasting],
+                [`Address ${s.ipAddress}`, s.health.ipAssigned],
+                ['DHCP server', s.health.dhcpActive],
+                ['AP service', s.health.serviceActive],
+              ].map(([label, okv]) => (
+                <li key={String(label)} className="flex items-center gap-1.5 rounded-md border border-border px-2 py-1.5">
+                  {okv ? <CheckCircle2 className="h-3.5 w-3.5 text-success" /> : <XCircle className="h-3.5 w-3.5 text-danger" />}
+                  <span className="truncate">{label}</span>
+                </li>
+              ))}
+            </ul>
+            {s.health.radioChannel !== null && s.health.hostapdChannel !== null && s.health.radioChannel !== s.health.hostapdChannel && (
+              <p className="text-xs text-warning">hostapd reports channel {s.health.hostapdChannel}, the radio is physically on channel {s.health.radioChannel}.</p>
+            )}
             <KeyValue
               items={[
                 { label: 'SSID', value: s.ssid },
@@ -226,7 +242,7 @@ export function AccessPointPage() {
                       <option value="2.4GHz">2.4 GHz (best compatibility)</option>
                       <option value="5GHz">5 GHz</option>
                     </Select>
-                    <Select label="Channel" value={form.channel} disabled={locked || !caps?.canChangeChannel} onChange={(e) => set('channel', Number(e.target.value))} hint={`${channelToFrequency(form.channel, form.band)} MHz`}>
+                    <Select label="Default channel" value={form.channel} disabled={locked || !caps?.canChangeChannel} onChange={(e) => set('channel', Number(e.target.value))} hint={`${channelToFrequency(form.channel, form.band)} MHz · used when no external Wi-Fi is connected`}>
                       {channels.map((c) => (
                         <option key={c} value={c}>
                           {c}

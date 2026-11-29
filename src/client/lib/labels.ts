@@ -22,20 +22,31 @@ export interface StageInfo {
 /** User-facing labels for the connection state machine. */
 export const CONNECT_STAGE: Record<string, StageInfo> = {
   queued: { label: 'Preparing', tone: 'neutral' },
-  backing_up: { label: 'Saving current configuration', tone: 'neutral' },
-  aligning_channel: { label: 'Aligning access point channel', tone: 'warning', description: 'Devices on the local Wi-Fi may disconnect for a few seconds.' },
+  backing_up: { label: 'Backing up current configuration', tone: 'neutral' },
+  disconnecting: { label: 'Disconnecting current Wi-Fi', tone: 'accent' },
+  aligning_channel: { label: 'Moving access point to the new channel', tone: 'warning', description: 'Devices on the local Wi-Fi may disconnect for a few seconds.' },
+  verifying_ap: { label: 'Verifying access point, address and DHCP', tone: 'accent' },
   connecting: { label: 'Connecting', tone: 'accent' },
   authenticating: { label: 'Authenticating', tone: 'accent' },
   obtaining_ip: { label: 'Obtaining IP Address', tone: 'accent' },
+  verifying_connection: { label: 'Verifying network, lease and channel', tone: 'accent' },
   verifying_internet: { label: 'Checking Internet access', tone: 'accent' },
+  committing: { label: 'Saving configuration', tone: 'accent' },
   connected: { label: 'Connected · Internet Available', tone: 'success' },
   connected_no_internet: { label: 'Connected Without Internet', tone: 'warning' },
   incorrect_password: { label: 'Incorrect Password', tone: 'danger' },
   network_unavailable: { label: 'Network Unavailable', tone: 'danger' },
   connection_failed: { label: 'Connection Failed', tone: 'danger' },
+  channel_alignment_failed: { label: 'Access Point Channel Change Failed', tone: 'danger' },
   timeout: { label: 'Connection Timed Out', tone: 'danger' },
-  rolling_back: { label: 'Restoring previous connection', tone: 'warning' },
+  rolling_back: { label: 'Disconnecting from the target network', tone: 'warning' },
+  restoring_ap: { label: 'Restoring access point channel', tone: 'warning' },
+  restoring_wifi: { label: 'Restoring previous Wi-Fi configuration', tone: 'warning' },
+  verifying_rollback: { label: 'Verifying local access and previous connection', tone: 'warning' },
+  guard_rollback: { label: 'Independent network guard rollback', tone: 'warning' },
 };
+
+export const ROLLBACK_STAGES = ['rolling_back', 'restoring_ap', 'restoring_wifi', 'verifying_rollback', 'guard_rollback'];
 
 export const SERVICE_TONE: Record<ServiceState, Tone> = {
   active: 'success',

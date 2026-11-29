@@ -185,6 +185,7 @@ function MockScenarios() {
     ['TP-Link_8A3F', 'tplink8a3f', 'Authenticates, DHCP fails → Connection Failed'],
     ['FarAway-AP', 'faraway123', 'Network Unavailable (may disappear from scans)'],
     ['Neighbor-Network', 'unknown', 'Incorrect Password'],
+    ['Rollback-Fail-Test', 'anything', 'Incorrect Password + rollback cannot be verified → network guard finishes later'],
     ['Rascal-Hidden', 'hidden-pass', 'Hidden network (use “Hidden network”)'],
     ['Radar-Zone-5G / Corporate-WLAN', '—', 'Unsupported (DFS channel / Enterprise)'],
     ['Any network', 'wrongpassword', 'Always Incorrect Password'],
@@ -270,6 +271,13 @@ export function WifiPage() {
       />
 
       <div className="space-y-4">
+        {status.data?.networkGuard.pending && (
+          <Alert tone="warning" title="A network change is being protected by the independent network guard">
+            {status.data.activeOperationId
+              ? 'A connection change is in progress. If the panel stops responding, the previous configuration is restored automatically.'
+              : `The last rollback could not be verified. The network guard will restore the previous configuration${status.data.networkGuard.deadlineAt ? ` by ${new Date(status.data.networkGuard.deadlineAt).toLocaleTimeString()}` : ''}. The local panel remains available.`}
+          </Alert>
+        )}
         {status.data ? <CurrentConnection status={status.data} /> : status.isLoading ? <Card className="p-5"><SkeletonRows rows={1} /></Card> : null}
 
         <Card>

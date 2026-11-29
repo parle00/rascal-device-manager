@@ -58,6 +58,16 @@ const EnvSchema = z.object({
   AP_INTERFACE: interfaceName.optional().default('ap0'),
   AP_SERVICE: z.string().optional().default('rascal-ap.service'),
   DHCP_SERVICE: z.string().optional().default('rascal-dhcp.service'),
+  WIFI_SERVICE: z
+    .string()
+    .regex(/^[a-zA-Z0-9@_.-]+\.service$/, 'Must be a systemd service name')
+    .optional()
+    .default('netplan-wpa-wlan0.service'),
+  AP_ADDRESS: z
+    .string()
+    .regex(/^\d{1,3}(\.\d{1,3}){3}\/\d{1,2}$/, 'Must be an address with prefix, e.g. 192.168.1.1/24')
+    .optional()
+    .default('192.168.1.1/24'),
   WIFI_CONNECT_TIMEOUT_SECONDS: int(45, 10, 300),
   AP_CONFIRM_TIMEOUT_SECONDS: int(120, 1, 900),
   AUTO_CONNECT_ON_STARTUP: bool(true),
@@ -71,6 +81,9 @@ const EnvSchema = z.object({
   LINUX_HOSTAPD_CONFIG: z.string().optional().default('/etc/rascal-device-manager/hostapd-ap0.conf'),
   LINUX_DNSMASQ_CONFIG: z.string().optional().default('/etc/rascal-device-manager/dnsmasq-ap0.conf'),
   LINUX_DHCP_LEASES_FILE: z.string().optional().default('/var/lib/misc/dnsmasq.leases'),
+  LINUX_WPA_CONFIG: z.string().optional().default('/etc/rascal-device-manager/wpa-wlan0.conf'),
+  /** Extra time the independent guard waits after the app's own deadline before it intervenes. */
+  GUARD_MARGIN_SECONDS: int(90, 10, 3600),
 
   // --- mock mode only ---
   MOCK_SPEED: z.coerce.number().min(0.001).max(100).optional().default(1),
@@ -105,6 +118,9 @@ export interface AppConfig {
     apInterface: string;
     apService: string;
     dhcpService: string;
+    wifiService: string;
+    apAddress: string;
+    apPrefixLength: number;
     connectTimeoutMs: number;
     apConfirmTimeoutMs: number;
     autoConnectOnStartup: boolean;
@@ -118,6 +134,8 @@ export interface AppConfig {
     hostapdConfig: string;
     dnsmasqConfig: string;
     dhcpLeasesFile: string;
+    wpaConfig: string;
+    guardMarginMs: number;
   };
   mock: { speed: number };
 }
@@ -185,6 +203,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, overrides: Part
       apInterface: e.AP_INTERFACE,
       apService: e.AP_SERVICE,
       dhcpService: e.DHCP_SERVICE,
+      wifiService: e.WIFI_SERVICE,
+      apAddress: e.AP_ADDRESS.split('/')[0]!,
+      apPrefixLength: Number(e.AP_ADDRESS.split('/')[1]),
       connectTimeoutMs: e.WIFI_CONNECT_TIMEOUT_SECONDS * 1000,
       apConfirmTimeoutMs: e.AP_CONFIRM_TIMEOUT_SECONDS * 1000,
       autoConnectOnStartup: e.AUTO_CONNECT_ON_STARTUP,
@@ -198,6 +219,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, overrides: Part
       hostapdConfig: e.LINUX_HOSTAPD_CONFIG,
       dnsmasqConfig: e.LINUX_DNSMASQ_CONFIG,
       dhcpLeasesFile: e.LINUX_DHCP_LEASES_FILE,
+      wpaConfig: e.LINUX_WPA_CONFIG,
+      guardMarginMs: e.GUARD_MARGIN_SECONDS * 1000,
     },
     mock: { speed: e.MOCK_SPEED },
   };

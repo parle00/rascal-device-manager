@@ -1,0 +1,13 @@
+# /etc/systemd/system/rascal-network-guard.service
+[Unit]
+Description=Rascal network guard (independent rollback and local access watchdog)
+After=rascal-ap.service rascal-dhcp.service
+# Must not depend on the panel: it exists to work when the panel does not.
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/rascal-device-manager/rascal-network-guard check
+TimeoutStartSec=240
+# No PrivateTmp: wpa_cli / hostapd_cli need their reply sockets in the real /tmp.
+ProtectHome=true
+NoNewPrivileges=true

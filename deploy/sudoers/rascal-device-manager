@@ -1,5 +1,9 @@
 # /etc/sudoers.d/rascal-device-manager  (root:root 0440, validate with: visudo -cf <file>)
-# The service user may run exactly one program as root, without a password:
-# the privileged helper, which validates every argument itself.
-Defaults:rascal !requiretty, env_reset, secure_path="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+#
+# The service user may run exactly one program as root, without a password: the privileged
+# helper, which validates every argument itself.
+#
+# Kept deliberately minimal so it works with both classic sudo and sudo-rs (Ubuntu 25.10+):
+# sudo-rs rejects some Defaults such as "!requiretty". env_reset and secure_path are the
+# distribution defaults in /etc/sudoers.
 rascal ALL=(root) NOPASSWD: /usr/local/lib/rascal-device-manager/rascal-helper

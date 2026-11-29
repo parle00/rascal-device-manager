@@ -1,5 +1,6 @@
 # /etc/rascal-device-manager/helper.conf  (root:root 0644)
-# Read by the privileged helper. Only KEY=VALUE lines are parsed; nothing is executed.
+# Read by rascal-helper, rascal-network-guard and the AP start-up scripts.
+# Only KEY=VALUE lines are parsed and validated; nothing is executed.
 
 # Master switch for every mutating helper command. Keep false until the network
 # integration has been validated manually (see deploy/network-integration.md).
@@ -10,7 +11,22 @@ WIFI_IF=wlan0
 AP_IF=ap0
 AP_SERVICE=rascal-ap.service
 DHCP_SERVICE=rascal-dhcp.service
+# wpa_supplicant unit managing wlan0 (netplan generates netplan-wpa-<if>.service).
+WIFI_SERVICE=netplan-wpa-wlan0.service
 
-# Managed copies edited by the helper (must live in /etc/rascal-device-manager/).
+# Managed files (must live in /etc/rascal-device-manager/).
 HOSTAPD_CONF=/etc/rascal-device-manager/hostapd-ap0.conf
 DNSMASQ_CONF=/etc/rascal-device-manager/dnsmasq-ap0.conf
+WPA_CONF=/etc/rascal-device-manager/wpa-wlan0.conf
+# wpa_supplicant control socket directory (ctrl_interface=DIR=...).
+WPA_CTRL=/run/wpa_supplicant
+
+# AP address assigned to ap0 by rascal-ap-ready.sh after hostapd starts.
+AP_ADDRESS=192.168.1.1/24
+AP_READY_SCRIPT=/usr/local/bin/rascal-ap-ready.sh
+
+# Standalone AP channel when no external Wi-Fi is associated (and nothing was chosen in the panel).
+DEFAULT_CHANNEL=6
+DEFAULT_HW_MODE=g
+# At boot only: seconds rascal-ap-setup.sh waits for wlan0 to associate before using the default.
+STA_WAIT_SECONDS=10

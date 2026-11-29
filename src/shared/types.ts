@@ -149,6 +149,14 @@ export interface WifiStatusDto {
   savedNetworkId: number | null;
   internet: InternetStatusDto;
   activeOperationId: string | null;
+  /** Set while a network transaction is open or an independent rollback is still pending. */
+  networkGuard: NetworkGuardStatusDto;
+}
+
+export interface NetworkGuardStatusDto {
+  pending: boolean;
+  kind: 'wifi.connect' | 'ap.config' | null;
+  deadlineAt: string | null;
 }
 
 export interface WifiConnectRequest {
@@ -170,6 +178,7 @@ export type WifiConnectOutcome =
   | 'incorrect_password'
   | 'network_unavailable'
   | 'connection_failed'
+  | 'channel_alignment_failed'
   | 'timeout';
 
 export interface WifiConnectResultDto {
@@ -177,7 +186,13 @@ export interface WifiConnectResultDto {
   ssid: string;
   ipAddress: string | null;
   savedNetworkId: number | null;
+  /** True only when the rollback was performed AND verified. */
   rolledBack: boolean;
+  rollbackVerified: boolean;
+  /** Problems found while rolling back / verifying (empty on success). */
+  rollbackIssues: string[];
+  /** AP broadcasting + AP IP + DHCP verified after the operation. */
+  localAccessVerified: boolean;
   restoredSsid: string | null;
 }
 
@@ -232,18 +247,27 @@ export const TERMINAL_OPERATION_STATUSES: readonly OperationStatus[] = [
 export type WifiConnectStage =
   | 'queued'
   | 'backing_up'
+  | 'disconnecting'
+  | 'aligning_channel'
+  | 'verifying_ap'
   | 'connecting'
   | 'authenticating'
   | 'obtaining_ip'
-  | 'aligning_channel'
+  | 'verifying_connection'
   | 'verifying_internet'
+  | 'committing'
   | 'connected'
   | 'connected_no_internet'
   | 'incorrect_password'
   | 'network_unavailable'
   | 'connection_failed'
+  | 'channel_alignment_failed'
   | 'timeout'
-  | 'rolling_back';
+  | 'rolling_back'
+  | 'restoring_ap'
+  | 'restoring_wifi'
+  | 'verifying_rollback'
+  | 'guard_rollback';
 
 export interface OperationHistoryEntryDto {
   stage: string;
@@ -318,7 +342,23 @@ export interface PendingApChangeDto {
   changedFields: string[];
 }
 
-export type AccessPointState = 'active' | 'inactive' | 'restarting' | 'error';
+/** degraded = hostapd runs but the AP IP or DHCP is missing (clients cannot reach the panel). */
+export type AccessPointState = 'active' | 'degraded' | 'inactive' | 'restarting' | 'error';
+
+/** AP health is more than "service active": broadcast + AP address + DHCP must all be up. */
+export interface ApHealthDto {
+  healthy: boolean;
+  serviceActive: boolean;
+  broadcasting: boolean;
+  ipAssigned: boolean;
+  dhcpActive: boolean;
+  /** Channel hostapd reports. */
+  hostapdChannel: number | null;
+  /** Channel the physical interface is really on (iw). Authoritative. */
+  radioChannel: number | null;
+  issues: string[];
+  checkedAt: string;
+}
 
 export interface AccessPointStatusDto {
   interface: string;
@@ -336,6 +376,7 @@ export interface AccessPointStatusDto {
   channelLockedBySta: boolean;
   capabilities: ApCapabilitiesDto;
   pendingChange: PendingApChangeDto | null;
+  health: ApHealthDto;
 }
 
 export interface ConnectedClientDto {

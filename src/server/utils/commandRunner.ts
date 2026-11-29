@@ -45,11 +45,22 @@ export const HELPER_SUBCOMMANDS = [
   'wifi-disconnect',
   'wifi-reconnect',
   'wifi-dhcp-renew',
+  'wifi-get-network',
+  'wifi-flush-addr',
+  'wifi-backup-config',
+  'wifi-restore-config',
+  'wifi-reconfigure',
   'ap-status',
   'ap-update',
   'ap-set-channel',
+  'ap-channel-clear',
+  'ap-recover',
   'ap-backup',
   'ap-restore',
+  'txn-begin',
+  'txn-end',
+  'txn-status',
+  'txn-rollback',
   'service-restart',
   'system-reboot',
   'system-poweroff',
@@ -67,6 +78,12 @@ export interface CommandRunnerOptions {
   logger: Logger;
 }
 
+/** Abstraction used by the Linux providers (lets tests substitute a simulated device). */
+export interface ICommandRunner {
+  run(binary: string, args: readonly string[], options?: RunOptions): Promise<CommandResult>;
+  helper(subcommand: HelperSubcommand, args?: readonly string[], options?: RunOptions): Promise<CommandResult>;
+}
+
 /**
  * The only place in the application that starts processes.
  *
@@ -80,7 +97,7 @@ export interface CommandRunnerOptions {
  *
  * This class must only be instantiated in DEVICE_MODE=linux.
  */
-export class CommandRunner {
+export class CommandRunner implements ICommandRunner {
   private readonly allowed: Set<string>;
   private readonly timeoutMs: number;
 

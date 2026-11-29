@@ -1,10 +1,12 @@
-import type { AccessPointState, ApBand, ApCapabilitiesDto, ConnectedClientDto } from '@shared/types';
+import type { AccessPointState, ApBand, ApCapabilitiesDto, ApHealthDto, ConnectedClientDto } from '@shared/types';
 import type { ApConfig } from '../../models';
 
 export interface ApRuntimeStatus {
   state: AccessPointState;
   macAddress: string | null;
+  /** Real radio channel (iw) when available. */
   channel: number;
+  band: ApBand;
   frequencyMhz: number;
   uptimeSeconds: number | null;
   clientCount: number;
@@ -13,6 +15,15 @@ export interface ApRuntimeStatus {
 export interface ApBackup {
   id: string;
   createdAt: string;
+}
+
+export interface SetChannelOptions {
+  /**
+   * Write a root-owned, expiring channel override so the AP start-up script uses this channel
+   * instead of deriving one (explicit request vs. normal boot).
+   */
+  override: boolean;
+  ttlSeconds?: number;
 }
 
 export interface IAccessPointProvider {
@@ -24,15 +35,16 @@ export interface IAccessPointProvider {
   capabilities(): ApCapabilitiesDto;
   getConfig(): Promise<ApConfig>;
   getStatus(): Promise<ApRuntimeStatus>;
+  /** Broadcast + AP address + DHCP + real channel, checked together. */
+  getHealth(): Promise<ApHealthDto>;
   getClients(): Promise<ConnectedClientDto[]>;
 
-  /** Snapshot of the current configuration files / state, restorable with `restore`. */
   backup(): Promise<ApBackup>;
   restore(backup: ApBackup): Promise<void>;
-  /** Writes the new configuration and restarts the AP (and DHCP if needed). */
   applyConfig(next: ApConfig, changedFields: string[]): Promise<void>;
-  /** Moves the AP to the given channel so it matches the station interface (single radio). */
-  setChannel(channel: number, band: ApBand): Promise<void>;
-  /** Makes sure the local AP and DHCP services are running ("restore local access"). */
+  /** Moves the AP to the given channel (restart) so it matches the station interface. */
+  setChannel(channel: number, band: ApBand, options: SetChannelOptions): Promise<void>;
+  clearChannelOverride(): Promise<void>;
+  /** Restore local access: restart AP, make sure the AP address and DHCP are up. */
   ensureUp(): Promise<void>;
 }

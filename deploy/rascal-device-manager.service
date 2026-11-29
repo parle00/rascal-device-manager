@@ -35,11 +35,16 @@ AmbientCapabilities=CAP_NET_BIND_SERVICE
 # --- Hardening -----------------------------------------------------------------
 # NOTE: NoNewPrivileges / RestrictSUIDSGID must stay off: the app reaches the privileged
 # helper through sudo (a setuid binary). The helper inherits this sandbox, so the paths it
-# writes are listed in ReadWritePaths. Validate on the device before tightening further.
+# writes are listed in ReadWritePaths.
+#
+# PrivateTmp MUST be false: wpa_cli and hostapd_cli bind their reply sockets in /tmp and
+# wpa_supplicant/hostapd (outside this sandbox) answer to that path. With a private /tmp the
+# replies never arrive and every call times out (verified on the device). /tmp is therefore
+# shared and writable.
 ProtectSystem=strict
-ReadWritePaths=/etc/rascal-device-manager /var/lib/rascal-helper
+ReadWritePaths=/etc/rascal-device-manager /var/lib/rascal-helper -/run/rascal-helper /tmp
 ProtectHome=true
-PrivateTmp=true
+PrivateTmp=false
 PrivateDevices=false
 ProtectKernelTunables=true
 ProtectKernelModules=true

@@ -135,11 +135,23 @@ else
 fi
 rm -f "$SUDOERS_TMP"
 
+# --- shared library, network guard, runtime dirs ---------------------------------------------
+info "Installing shared library and independent network guard"
+install -m 0644 -o root -g root "$SRC_DIR/deploy/system/rascal-common.sh" "$HELPER_DIR/rascal-common.sh"
+install -m 0755 -o root -g root "$SRC_DIR/deploy/system/rascal-network-guard" "$HELPER_DIR/rascal-network-guard"
+install -m 0644 -o root -g root "$SRC_DIR/deploy/system/rascal-helper.tmpfiles" /etc/tmpfiles.d/rascal-helper.conf
+systemd-tmpfiles --create /etc/tmpfiles.d/rascal-helper.conf
+install -m 0644 -o root -g root "$SRC_DIR/deploy/system/rascal-network-guard.service" /etc/systemd/system/rascal-network-guard.service
+install -m 0644 -o root -g root "$SRC_DIR/deploy/system/rascal-network-guard.timer" /etc/systemd/system/rascal-network-guard.timer
+# The AP start-up scripts (/usr/local/bin/rascal-ap-setup.sh, rascal-ap-ready.sh) are NOT
+# replaced automatically. Reference versions: deploy/system/ — see deploy/MIGRATION-1.1.md.
+
 # --- systemd -----------------------------------------------------------------------------
 info "Installing systemd unit"
 install -m 0644 -o root -g root "$SRC_DIR/deploy/rascal-device-manager.service" "/etc/systemd/system/$SERVICE"
 systemctl daemon-reload
 systemctl enable "$SERVICE" >/dev/null
+systemctl enable --now rascal-network-guard.timer >/dev/null
 if (( START )); then
   systemctl restart "$SERVICE"
   sleep 3
@@ -162,5 +174,8 @@ $(printf '\033[1;32m')Installation complete.$(printf '\033[0m')
     3. set ALLOW_CHANGES=true in $ETC_DIR/helper.conf
     4. sudo systemctl restart $SERVICE
 
-  hostapd, dnsmasq, Netplan and wpa_supplicant were NOT modified.
+  Network guard:      systemctl status rascal-network-guard.timer
+                      sudo /usr/local/lib/rascal-device-manager/rascal-network-guard status
+
+  hostapd, dnsmasq, Netplan, wpa_supplicant and the AP start-up scripts were NOT modified.
 DONE

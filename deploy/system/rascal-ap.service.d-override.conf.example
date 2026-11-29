@@ -1,0 +1,6 @@
+# EXAMPLE drop-in: /etc/systemd/system/rascal-ap.service.d/10-rascal-device-manager.conf
+# Only needed if your rascal-ap.service does not already run the setup/ready scripts.
+# Compare with `systemctl cat rascal-ap.service` before using it.
+[Service]
+ExecStartPre=/usr/local/bin/rascal-ap-setup.sh
+ExecStartPost=/usr/local/bin/rascal-ap-ready.sh

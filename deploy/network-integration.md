@@ -1,6 +1,6 @@
 # Ağ Entegrasyonu Rehberi (Linux Mode)
 
-Bu belge, Rascal Device Manager'ın gerçek Raspberry Pi üzerinde **Linux Mode** ile çalıştırılması için gereken manuel adımları anlatır. Kurulum script'i (`scripts/install.sh`) bu adımların **hiçbirini** otomatik yapmaz: hostapd, dnsmasq, Netplan, wpa_supplicant ve mevcut `rascal-ap` / `rascal-dhcp` servisleri olduğu gibi bırakılır.
+Bu belge, Rascal Device Manager'ın gerçek Raspberry Pi üzerinde **Linux Mode** ile çalıştırılması için gereken manuel adımları anlatır. Kurulu bir 1.0.0 cihazını yükseltiyorsanız önce [MIGRATION-1.1.md](MIGRATION-1.1.md) rehberine bakın. Kurulum script'i (`scripts/install.sh`) bu adımların **hiçbirini** otomatik yapmaz: hostapd, dnsmasq, Netplan, wpa_supplicant ve mevcut `rascal-ap` / `rascal-dhcp` servisleri olduğu gibi bırakılır.
 
 > **Altın kural:** Her adımı cihaza fiziksel erişiminiz varken (klavye + monitör veya seri konsol) uygulayın. Wi-Fi yapılandırması hatalı olursa SSH ve panel erişimi aynı anda kaybolabilir.
 
@@ -13,7 +13,9 @@ Bu belge, Rascal Device Manager'ın gerçek Raspberry Pi üzerinde **Linux Mode*
 | İşletim sistemi | Ubuntu Server (ARM64) |
 | Cihaz | Raspberry Pi 4 (Pi Zero 2 W da desteklenir) |
 | Yerel AP arayüzü | `ap0` — hostapd (`rascal-ap.service`) |
-| Harici Wi-Fi arayüzü | `wlan0` — wpa_supplicant |
+| Harici Wi-Fi arayüzü | `wlan0` — wpa_supplicant (`netplan-wpa-wlan0.service`, kalıcı yapılandırma `/etc/rascal-device-manager/wpa-wlan0.conf`) |
+| hostapd / dnsmasq yapılandırması | `/etc/rascal-device-manager/hostapd-ap0.conf`, `/etc/rascal-device-manager/dnsmasq-ap0.conf` |
+| AP başlangıç script'leri | `/usr/local/bin/rascal-ap-setup.sh` (arayüz + kanal), `/usr/local/bin/rascal-ap-ready.sh` (hostapd sonrası `192.168.1.1/24`) → ardından DHCP |
 | DHCP | dnsmasq (`rascal-dhcp.service`), aralık 192.168.1.10 – 192.168.1.200 |
 | Yerel IP / gateway | 192.168.1.1 |
 | Ağ yapılandırması | Netplan + systemd-networkd (NetworkManager bu arayüzleri yönetmiyor) |
@@ -28,20 +30,24 @@ Bu belge, Rascal Device Manager'ın gerçek Raspberry Pi üzerinde **Linux Mode*
                 │   └─ sudo -n rascal-helper ──► root    │
                 │                                        │
                 │ wlan0 (wpa_supplicant) ))) Ev/Ofis AP ─┼──► İnternet
+                │                                        │
+                │ rascal-network-guard.timer (root, 30s) │  ← panelden bağımsız rollback / AP watchdog
                 └────────────────────────────────────────┘
 ```
 
 ## 2. Güvenlik modeli (özet)
 
 * Node.js uygulaması **root değildir**; `rascal` sistem kullanıcısıyla çalışır.
-* Ayrıcalık gerektiren her işlem tek bir programdan geçer: `/usr/local/lib/rascal-device-manager/rascal-helper` (root:root 0755). `sudoers` kuralı yalnızca bu programa izin verir.
+* Ayrıcalık gerektiren her işlem tek bir programdan geçer: `/usr/local/lib/rascal-device-manager/rascal-helper` (root:root 0755). `sudoers` kuralı yalnızca bu programa izin verir. Kural tek satırdır; sudo-rs `!requiretty` gibi bazı `Defaults` ayarlarını desteklemediği için bunlar kullanılmaz.
+* Helper, bağımsız guard ve AP başlangıç script'leri ortak `rascal-common.sh` kütüphanesini kullanır (root:root 0644). Hepsi yapılandırmayı `helper.conf`'tan okur (doğrulanır, source edilmez).
 * Helper sabit bir komut listesi kabul eder, her argümanı yeniden doğrular; SSID'ler hex olarak gelir, şifreler/PSK'ler **stdin** üzerinden okunur (process listesinde görünmez).
 * Mutasyonlar iki ayrı anahtarla korunur:
   1. `/etc/rascal-device-manager/rascal.env` → `LINUX_ALLOW_SYSTEM_CHANGES=true`
   2. `/etc/rascal-device-manager/helper.conf` → `ALLOW_CHANGES=true`
 
   İkisi de varsayılan olarak `false`'tur. Yalnızca biri açıksa hiçbir değişiklik yapılamaz.
-* İstisna: `service-restart rascal-ap.service|rascal-dhcp.service` her zaman izinlidir; bu, "yerel erişimi geri yükleme" mekanizmasının değişiklikler kapalıyken bile çalışabilmesi içindir.
+* İstisna: `ap-recover`, `service-restart` ve `txn-rollback` her zaman izinlidir; bu, "yerel erişimi geri yükleme" mekanizmasının değişiklikler kapalıyken bile çalışabilmesi içindir.
+* Panelin systemd servisinde `PrivateTmp=false` ve `ReadWritePaths=… /tmp` zorunludur: `wpa_cli`/`hostapd_cli` yanıt soketlerini `/tmp`'de açar; özel `/tmp` ile tüm çağrılar zaman aşımına uğrar (cihazda doğrulandı).
 
 ## 3. Ön koşullar
 
@@ -93,63 +99,39 @@ ALLOWED_CLIENT_CIDRS=192.168.1.0/24
 * `ALLOWED_CLIENT_CIDRS` → uygulama seviyesinde ikinci savunma hattı.
 * Servis açılışta `ap0` henüz IP almadıysa `EADDRNOTAVAIL` ile kapanır ve `Restart=always` sayesinde 3 sn sonra tekrar dener. Bunu istemiyorsanız `HOST=0.0.0.0` kullanın (bu durumda `ALLOWED_CLIENT_CIDRS` **mutlaka** ayarlanmalı) veya `sysctl net.ipv4.ip_nonlocal_bind=1`.
 
-## 5. Yönetilen hostapd kopyası (AP ayarlarını panelden değiştirmek için)
+## 5. Yönetilen yapılandırma dosyaları
 
-Helper orijinal hostapd dosyanıza **asla** dokunmaz; yalnızca `/etc/rascal-device-manager/hostapd-ap0.conf` kopyasını düzenler. AP ayarlarının panelden değiştirilebilmesi için `rascal-ap.service`'in bu kopyayı kullanması gerekir. Bu tamamen manuel ve geri alınabilir bir adımdır.
+Mevcut cihazda hostapd, dnsmasq ve wpa_supplicant zaten `/etc/rascal-device-manager/` altındaki dosyaları kullanıyor:
 
-```bash
-# 1) Mevcut servis tanımını inceleyin; hostapd hangi dosyayı kullanıyor?
-systemctl cat rascal-ap.service
+| Dosya | Kullanan | Helper ne yapar |
+|---|---|---|
+| `hostapd-ap0.conf` | `rascal-ap.service` | Kanal/SSID/güvenlik değişikliği (`ap-set-channel`, `ap-update`), yedek/geri yükleme (`ap-backup`, `ap-restore`) |
+| `dnsmasq-ap0.conf` | `rascal-dhcp.service` | Yalnızca okunur ve AP yedeğine dahil edilir |
+| `wpa-wlan0.conf` | `netplan-wpa-wlan0.service` | wpa_supplicant `save_config` ile yazar; helper bağlantı öncesi yedekler (`wifi-backup-config`) ve rollback'te geri yükler (`wifi-restore-config` + `reconfigure`) |
 
-# 2) Kopyayı oluşturun (kaynak yolu kendi sisteminize göre değiştirin)
-sudo cp -p /etc/hostapd/rascal-ap.conf /etc/rascal-device-manager/hostapd-ap0.conf
-sudo chown root:root /etc/rascal-device-manager/hostapd-ap0.conf
-sudo chmod 0600 /etc/rascal-device-manager/hostapd-ap0.conf
+Yedekler root'a ait `/var/lib/rascal-helper/backups/` dizininde tutulur (her türden son 10 yedek).
 
-# 3) Panelin okuyabilmesi için (şifre içermeyen alanları okur) grup okuma izni:
-sudo chgrp rascal /etc/rascal-device-manager/hostapd-ap0.conf
-sudo chmod 0640 /etc/rascal-device-manager/hostapd-ap0.conf
-
-# 4) Servisi drop-in ile yeni dosyaya yönlendirin (orijinal unit dosyası değişmez)
-sudo systemctl edit rascal-ap.service
-```
-
-Açılan editöre (mevcut `ExecStart` satırını kendi sisteminizdekiyle eşleştirerek):
-
-```ini
-[Service]
-ExecStart=
-ExecStart=/usr/sbin/hostapd /etc/rascal-device-manager/hostapd-ap0.conf
-```
-
-```bash
-sudo systemctl daemon-reload
-sudo systemctl restart rascal-ap.service
-systemctl status rascal-ap.service      # active (running) olmalı
-```
-
-**Geri alma:** `sudo systemctl revert rascal-ap.service && sudo systemctl restart rascal-ap.service`
-
-> Kopyada `ssid=` yerine `ssid2=<hex>` kullanılması normaldir; helper SSID'yi hex yazar (özel karakterler güvenli olur).
+İzinler: panel (`rascal` kullanıcısı) `hostapd-ap0.conf` ve `dnsmasq-ap0.conf` dosyalarını okuyabilmelidir (`root:rascal 0640`). `wpa-wlan0.conf` okunmaz.
 
 ### dnsmasq
 
 * Bağlı istemci listesi `LINUX_DHCP_LEASES_FILE` (varsayılan `/var/lib/misc/dnsmasq.leases`) dosyasından okunur. `rascal` kullanıcısının okuyabildiğini doğrulayın: `sudo -u rascal cat /var/lib/misc/dnsmasq.leases`.
-* DHCP aralığı yalnızca görüntülenir (`LINUX_DNSMASQ_CONFIG` dosyasından). Linux Mode'da IP/subnet/DHCP değişikliği **desteklenmez** (`canChangeNetwork=false`), çünkü Netplan değişikliği gerektirir ve uzaktan yapılması erişimi kalıcı olarak kesebilir.
+* Linux Mode'da IP/subnet/DHCP değişikliği **desteklenmez** (`canChangeNetwork=false`), çünkü Netplan değişikliği gerektirir ve uzaktan yapılması erişimi kalıcı olarak kesebilir.
 
 ## 6. wpa_supplicant gereksinimleri
 
-`wlan0` yönetimi `wpa_cli` üzerinden yapılır. wpa_supplicant yapılandırmanızda şunlar olmalı:
+`wlan0` yönetimi `wpa_cli -p $WPA_CTRL -i wlan0` üzerinden yapılır. `wpa-wlan0.conf` içinde şunlar olmalı:
 
 ```ini
-ctrl_interface=DIR=/run/wpa_supplicant GROUP=netdev
-update_config=1          # save_config ile ağların kalıcı olarak kaydedilebilmesi için
-country=TR               # ülke kodu (5 GHz kanalları ve güç limitleri için zorunlu)
+ctrl_interface=DIR=/run/wpa_supplicant GROUP=netdev   # helper.conf → WPA_CTRL ile aynı dizin
+update_config=1                                       # save_config ile kalıcı kayıt için
+country=TR
 ```
 
-* Servis adı: `wpa_supplicant@wlan0.service` (farklıysa `LinuxSystemProvider` servis listesini güncelleyin).
-* DHCP, `wlan0` için systemd-networkd tarafından yapılır (Netplan'da `dhcp4: true`). Helper bağlantı sonrası `networkctl renew wlan0` çağırır.
-* Panelin kaydettiği ağlar hem SQLite'ta (meta veri + türetilmiş PSK) hem wpa_supplicant yapılandırmasında tutulur. WPA/WPA2 için düz şifre yerine **PBKDF2 ile türetilmiş 64 hex PSK** kullanılır; düz şifre helper'a hiç ulaşmaz. WPA3-SAE PSK desteklemediği için SAE şifresi stdin ile iletilir.
+* Servis adı yapılandırılabilir: `rascal.env` → `WIFI_SERVICE`, `helper.conf` → `WIFI_SERVICE` (varsayılan `netplan-wpa-wlan0.service`).
+* `netplan apply`/`netplan generate` servisi yeniden oluşturabilir; `wpa-wlan0.conf`'u kullandıran drop-in'inizin korunduğunu kontrol edin.
+* DHCP, `wlan0` için systemd-networkd tarafından yapılır. Helper bağlantı sonrası `networkctl renew wlan0` çağırır.
+* WPA/WPA2 için düz şifre yerine **PBKDF2 ile türetilmiş 64 hex PSK** kullanılır; düz şifre helper'a ulaşmaz. WPA3-SAE şifresi stdin ile iletilir. Hiçbir helper komutu şifreyi geri okuyamaz (`wifi-get-network` alan allowlist'i `psk` içermez).
 
 ## 7. AP + STA tek kanal kısıtı
 
@@ -160,8 +142,16 @@ Tek radyolu çipte (`brcmfmac`) `ap0` ve `wlan0` aynı anda farklı kanallarda �
    * `channel-change` — AP aynı bantta başka kanala taşınacak (istemciler birkaç saniye kopar)
    * `band-change` — AP 2.4 ⇄ 5 GHz değiştirecek; yalnızca 2.4 GHz destekleyen cihazlar paneli kaybedebilir
    * `unsupported` — DFS (52–144) veya 6 GHz kanalı; AP bu kanallarda yayın yapamaz, bağlantıya izin verilmez
-2. **Bağlantı akışı:** yedekle → AP'yi hedef kanala taşı (`ap-set-channel`) → wlan0'ı bağla → gerçek kanalı doğrula, gerekirse tekrar hizala → İnternet kontrolü.
-3. **Başarısızlıkta:** önceki wlan0 yapılandırması geri yüklenir, AP önceki kanalına döner, AP/DHCP servislerinin çalıştığı doğrulanır.
+2. **Bağlantı akışı (1.1.0):**
+   1. *backing_up* — wlan0 snapshot'ı (tüm ağların önceliği ve etkin/pasif durumu, `wpa-wlan0.conf` yedeği), AP kanalı; helper ile root'a ait **guard transaction** açılır
+   2. *disconnecting* — `wpa_cli disconnect` (wpa_supplicant `select_network`/`reconnect` gelene kadar kendiliğinden bağlanmaz), `ip -4 addr flush dev wlan0` (eski adres yeni lease sanılamaz)
+   3. *aligning_channel* — helper süreli bir **kanal override**'ı yazar, `hostapd-ap0.conf` kanalını değiştirir, `rascal-ap` yeniden başlar; `rascal-ap-setup.sh` override'ı kullanır
+   4. *verifying_ap* — servis + hostapd yayını + `ap0` üzerinde `192.168.1.1/24` + DHCP + `iw` ile gerçek kanal
+   5. *connecting / authenticating / obtaining_ip* — hedef ağ **yeni geçici kayıt** olarak eklenir; aynı SSID'li eski kayıt silinmez, hiçbir şey kalıcı kaydedilmez
+   6. *verifying_connection* — `wpa_state=COMPLETED`, SSID eşleşmesi, BSSID'nin taramadaki ESS'e ait olması, adresin **bu denemede** alınmış olması, AP ve STA'nın gerçek kanallarının aynı olması (değilse yeniden hizalama)
+   7. *verifying_internet* — wlan0 adresine bağlı TCP denemesi (Wi-Fi bağlantısından ayrı raporlanır)
+   8. *committing* — eski kayıt şimdi silinir, diğer ağların etkin/pasif durumu geri yazılır, `save_config`, override temizlenir, guard transaction kapatılır
+3. **Başarısızlıkta:** hedef bağlantı kesilir → AP önceki kanala döner → `wpa-wlan0.conf` yedeği geri yüklenip `reconfigure` → önceki ağ seçilir → AP IP, DHCP, yayın ve önceki Wi-Fi bağlantısı **doğrulanır**. Doğrulanamazsa bağımsız guard aynı geri almayı kendi koduyla dener; o da doğrulanamazsa işlem `ROLLBACK_FAILED` olarak raporlanır ve transaction açık kalır (guard timer tekrar dener).
 4. Bağlantı sırasında AP yeniden başlarken tarayıcı geçici olarak kopar. Arayüz bunu "Device not reachable" bandıyla gösterir ve işlem durumunu sorgulamaya devam eder; işlem sunucuda yürümeye devam eder ve sonucu SQLite'ta saklanır.
 
 **Cihaz üzerinde doğrulanması gerekenler:**
@@ -174,29 +164,30 @@ Tek radyolu çipte (`brcmfmac`) `ap0` ve `wlan0` aynı anda farklı kanallarda �
 
 | Mekanizma | Nerede | Davranış |
 |---|---|---|
-| Bağlantı zaman aşımı | `WIFI_CONNECT_TIMEOUT_SECONDS` (45 sn) | Süre dolarsa işlem `timeout` ile biter ve rollback yapılır |
-| Önceki yapılandırmayı yedekleme | `IWifiProvider.snapshot()`, `ap-backup` | wpa_supplicant ağ listesi + seçili ağ; hostapd/dnsmasq kopyaları `/var/lib/rascal-helper/backups` (son 10) |
-| Otomatik rollback (Wi-Fi) | `WifiService.failAndRollback` | Yeni eklenen kaydedilmemiş ağlar silinir, önceki ağ seçilir, AP kanalı geri alınır |
-| Commit/confirm (AP) | `AP_CONFIRM_TIMEOUT_SECONDS` (120 sn) | SSID/şifre/kanal değişikliğinden sonra kullanıcı yeni ağa bağlanıp "Keep changes" demezse otomatik geri alınır |
-| Bağlantı doğrulama | `verifying_internet` aşaması | wlan0 IP'sine bağlı TCP denemesi (1.1.1.1:53 vb.); Wi-Fi bağlantısı ile İnternet erişimi ayrı raporlanır |
-| Yerel erişimi geri yükleme | `ensureUp()` | AP servisi aktif değilse `rascal-ap` ve `rascal-dhcp` yeniden başlatılır (her rollback sonrası ve açılışta) |
-| İşlem durumunu saklama | SQLite `operations` tablosu | Uygulama çökerse açılışta yarım kalan işlemler `interrupted` olarak işaretlenir; süresi geçmiş onay bekleyen AP değişiklikleri geri alınır |
+| Bağlantı zaman aşımı | `WIFI_CONNECT_TIMEOUT_SECONDS` (45 sn) | Süre dolarsa `timeout` → rollback |
+| Önceki yapılandırmayı yedekleme | `snapshot()`, `wifi-backup-config`, `ap-backup` | Ağ listesi + öncelikler + etkin/pasif durumları; `wpa-wlan0.conf`, `hostapd-ap0.conf`, `dnsmasq-ap0.conf` kopyaları `/var/lib/rascal-helper/backups` |
+| Otomatik rollback (Wi-Fi) | `WifiService.failAndRollback` | Adım adım geri alma + doğrulama; doğrulanamazsa guard |
+| Commit/confirm (AP) | `AP_CONFIRM_TIMEOUT_SECONDS` (120 sn) | Onaylanmayan SSID/şifre/kanal değişikliği geri alınır; guard transaction ile çökmeye karşı da korunur |
+| Bağlantı doğrulama | `verifying_ap`, `verifying_connection`, `verifying_internet` | AP sağlığı, kimlik, taze DHCP adresi, gerçek kanal uyumu, İnternet |
+| Yerel erişimi geri yükleme | `ap-recover` | AP yeniden başlatılır, gerekirse `rascal-ap-ready.sh` / `ip addr replace`, DHCP yeniden başlatılır, sağlık doğrulanır |
+| İşlem durumunu saklama | SQLite `operations` + `/var/lib/rascal-helper/transaction` | Uygulama çökerse açılışta yarım işlem `interrupted` olur ve guard ile geri alınır |
+| **Bağımsız guard** | `rascal-network-guard.timer` (30 sn, root) | Süresi geçen transaction'ı geri alır (panel hiç açılmasa bile); açık transaction yoksa AP sağlığını korur. Transaction süresi: bağlantıda ≈ 2×zaman aşımı + 120 sn + `GUARD_MARGIN_SECONDS` (varsayılan ≈5 dk) |
 
-**Ek güvenlik ağı (önerilen):** Uygulamadan bağımsız basit bir watchdog, panel tamamen çökse bile AP'nin ayakta kalmasını sağlar:
-
-```ini
-# /etc/systemd/system/rascal-ap-watchdog.service
-[Service]
-Type=oneshot
-ExecStart=/bin/sh -c 'systemctl is-active --quiet rascal-ap.service || systemctl restart rascal-ap.service rascal-dhcp.service'
-
-# /etc/systemd/system/rascal-ap-watchdog.timer
-[Timer]
-OnBootSec=2min
-OnUnitActiveSec=1min
-[Install]
-WantedBy=timers.target
+```bash
+sudo /usr/local/lib/rascal-device-manager/rascal-network-guard status
+journalctl -t rascal-network-guard -n 50
 ```
+
+### Kanal override'ı ve normal açılış
+
+| Durum | `rascal-ap-setup.sh` kanal kaynağı |
+|---|---|
+| Panel kanal değişimi istedi | `override` — `/run/rascal-helper/ap-channel.override` (root, süreli; tmpfs → reboot'ta silinir) |
+| wlan0 bağlı | `sta` — `iw dev wlan0 info` gerçek kanalı (açılışta `STA_WAIT_SECONDS` beklenir) |
+| Panelde AP kanalı seçildi | `saved-default` — `/var/lib/rascal-helper/ap-default-channel` |
+| Hiçbiri | `DEFAULT_CHANNEL` = 6 → bağımsız AP |
+
+Son karar `/run/rascal-helper/ap-channel.state` dosyasına yazılır.
 
 ## 9. Linux Mode'u adım adım etkinleştirme
 
@@ -223,11 +214,14 @@ WantedBy=timers.target
 
 Linux provider'ları geliştirme ortamında çalıştırılmadı. Çıktı ayrıştırıcıları birim testleriyle doğrulandı, ancak gerçek cihazda şunlar kontrol edilmelidir:
 
-- [ ] `wpa_cli` çıktı formatları (`scan_results`, `status`, `list_networks`) — Ubuntu sürümüne göre küçük farklar olabilir.
+- [ ] `wpa_cli` çıktı formatları (`scan_results`, `status`, `list_networks`, `get_network`) — Ubuntu sürümüne göre küçük farklar olabilir.
+- [ ] `wpa_cli disconnect` sonrası wpa_supplicant kanal değişimi bitene kadar kendiliğinden bağlanmıyor.
+- [ ] `wpa_cli reconfigure` sonrası önceki ağa `select_network` ile dönülebiliyor.
+- [ ] `rascal-network-guard` timer'ı çalışıyor ve `status` çıktısı doğru.
 - [ ] Yanlış şifre tespiti: `[TEMP-DISABLED]` bayrağı ve `4WAY_HANDSHAKE → DISCONNECTED` geçişi.
 - [ ] `iw dev ap0 station dump` komutunun root olmadan çalışması (çalışmazsa helper'a taşınmalı).
 - [ ] `journalctl` erişimi (`systemd-journal` grubu) ve `systemctl show` çıktıları.
-- [ ] `ProtectSystem=strict` altında helper'ın `/etc/rascal-device-manager` ve `/var/lib/rascal-helper` dışına yazmaya ihtiyaç duymadığı.
+- [ ] `ProtectSystem=strict` altında helper'ın yalnızca `/etc/rascal-device-manager`, `/var/lib/rascal-helper`, `/run/rascal-helper` ve `/tmp`'ye yazdığı.
 - [ ] `hostapd_cli -i ap0 status` için kontrol soketinin (`ctrl_interface`) hostapd yapılandırmasında tanımlı olduğu.
 
 ## 11. Sorun giderme
@@ -238,5 +232,8 @@ Linux provider'ları geliştirme ortamında çalıştırılmadı. Çıktı ayrı
 | "System changes are disabled" | `rascal.env` ve `helper.conf` anahtarlarının ikisi de `true` mu? |
 | `sudo: a password is required` | `/etc/sudoers.d/rascal-device-manager` var mı, `visudo -c` hatasız mı? |
 | Tarama boş | `sudo wpa_cli -i wlan0 scan_results`, wpa_supplicant servisi aktif mi? |
-| Bağlantı sonrası panel kayboldu | AP kanal değiştirdi; cihaz Wi-Fi'ına yeniden bağlanın. 1–2 dk içinde rollback/ensureUp devreye girer |
+| Bağlantı sonrası panel kayboldu | AP kanal değiştirdi; cihaz Wi-Fi'ına yeniden bağlanın. Başarısızlıkta panel geri alır; panel de yanıt vermiyorsa guard transaction süresi dolunca geri alır |
+| `wpa_cli`/`hostapd_cli` zaman aşımı | Servis tanımında `PrivateTmp=false` ve `ReadWritePaths=… /tmp` olduğunu doğrulayın (`systemctl cat rascal-device-manager`) |
+| AP "Degraded" | hostapd çalışıyor ama `ap0` adresi veya DHCP yok: `sudo …/rascal-helper ap-recover` veya guard'ın bir sonraki turunu bekleyin |
+| `sudo: … requiretty` / sudo-rs hatası | `/etc/sudoers.d/rascal-device-manager` yalnızca tek kural satırı içermeli |
 | Loglar boş | `id rascal` çıktısında `systemd-journal` grubu var mı? |

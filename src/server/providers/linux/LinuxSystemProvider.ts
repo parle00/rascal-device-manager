@@ -2,7 +2,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import type { LogEntryDto, ServiceStatusDto, SystemResourcesDto } from '@shared/types';
 import type { AppConfig } from '../../config/env';
-import type { CommandRunner } from '../../utils/commandRunner';
+import type { ICommandRunner } from '../../utils/commandRunner';
 import { Errors } from '../../utils/errors';
 import type { Logger } from '../../utils/logger';
 import type { ISystemProvider, LogQuery, ProviderSystemInfo } from '../interfaces';
@@ -27,7 +27,7 @@ export class LinuxSystemProvider implements ISystemProvider {
   private readonly services: ServiceDef[];
 
   constructor(
-    private readonly runner: CommandRunner,
+    private readonly runner: ICommandRunner,
     private readonly config: AppConfig,
     private readonly logger: Logger,
   ) {
@@ -35,8 +35,9 @@ export class LinuxSystemProvider implements ISystemProvider {
     this.services = [
       { name: n.apService, displayName: 'Access Point', critical: true },
       { name: n.dhcpService, displayName: 'DHCP Server', critical: true },
-      { name: `wpa_supplicant@${n.wifiInterface}.service`, displayName: 'Wi-Fi Client', critical: false },
+      { name: n.wifiService, displayName: 'Wi-Fi Client', critical: false },
       { name: 'systemd-networkd.service', displayName: 'Network Manager', critical: true },
+      { name: 'rascal-network-guard.timer', displayName: 'Network Guard', critical: false },
       { name: 'rascal-device-manager.service', displayName: 'Device Manager', critical: true },
     ];
   }
@@ -125,7 +126,7 @@ export class LinuxSystemProvider implements ISystemProvider {
   }
 
   logSources(): string[] {
-    return this.services.map((s) => s.name);
+    return [...this.services.map((s) => s.name), 'rascal-network-guard.service'];
   }
 
   /** Requires the service user to be in the `systemd-journal` group. */

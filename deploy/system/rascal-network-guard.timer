@@ -1,0 +1,11 @@
+# /etc/systemd/system/rascal-network-guard.timer
+[Unit]
+Description=Run the Rascal network guard periodically
+
+[Timer]
+OnBootSec=60s
+OnUnitActiveSec=30s
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

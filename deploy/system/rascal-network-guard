@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# =============================================================================
+# rascal-network-guard — independent rollback and local-access watchdog
+#
+# Installed to /usr/local/lib/rascal-device-manager/rascal-network-guard (root:root 0755)
+# Runs as root from rascal-network-guard.timer (every 30 s), completely independent of
+# the Node.js panel. It keeps working when the panel has crashed, hangs or is stopped.
+#
+#   check     (timer) roll back an expired transaction; otherwise keep the AP healthy
+#   rollback  roll back the open transaction now (also used by `rascal-helper txn-rollback`)
+#   status    print AP health and transaction state
+# =============================================================================
+set -euo pipefail
+umask 077
+
+COMMON=/usr/local/lib/rascal-device-manager/rascal-common.sh
+[[ -f "$COMMON" && "$(stat -c '%u' "$COMMON")" == "0" ]] || { echo "rascal-network-guard: $COMMON missing" >&2; exit 2; }
+# shellcheck source=rascal-common.sh
+source "$COMMON"
+RASCAL_TAG=rascal-network-guard
+rascal_load_conf
+rascal_ensure_dirs
+
+mode="${1:-check}"
+
+# One guard at a time (timer tick vs. helper-triggered rollback).
+exec 9>"$RUN_DIR/guard.lock"
+if [[ "$mode" == "check" ]]; then
+  flock -n 9 || exit 0
+else
+  flock -w 180 9 || rascal_die "could not acquire guard lock"
+fi
+
+case "$mode" in
+  check)
+    # Expired overrides must never influence a later AP restart.
+    if [[ -f "$OVERRIDE_FILE" ]] && ! rascal_override_read; then rascal_override_clear; fi
+
+    if rascal_txn_read; then
+      if (( $(date +%s) >= TXN_DEADLINE )); then
+        rascal_rollback "deadline passed (panel did not finish the transaction)" || exit 1
+      fi
+      # An open, unexpired transaction belongs to the panel: AP restarts are expected.
+      exit 0
+    fi
+
+    if ! rascal_ap_health; then
+      rascal_ap_recover || { rascal_log "local access still unhealthy: ${H_ISSUES% }"; exit 1; }
+      rascal_log "local access restored"
+    fi
+    ;;
+  rollback)
+    rascal_rollback "requested" ;;
+  status)
+    if rascal_ap_health; then echo "ap=healthy channel=${H_CHANNEL:-?}"; else echo "ap=unhealthy issues=\"${H_ISSUES% }\" channel=${H_CHANNEL:-?}"; fi
+    if rascal_txn_read; then echo "transaction=$TXN_KIND id=$TXN_ID deadline=$TXN_DEADLINE attempts=$TXN_ATTEMPTS"; else echo "transaction=none"; fi
+    if rascal_override_read; then echo "override=channel $OV_CHANNEL ($OV_HW_MODE)"; else echo "override=none"; fi
+    ;;
+  *) rascal_die "usage: $0 check|rollback|status" ;;
+esac

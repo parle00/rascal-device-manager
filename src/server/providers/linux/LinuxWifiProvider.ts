@@ -2,52 +2,76 @@ import net from 'node:net';
 import type { InternetStatusDto, WifiSecurity } from '@shared/types';
 import type { AppConfig } from '../../config/env';
 import { sleep } from '../../utils/async';
-import type { CommandRunner } from '../../utils/commandRunner';
+import type { ICommandRunner } from '../../utils/commandRunner';
 import { Errors } from '../../utils/errors';
 import type { Logger } from '../../utils/logger';
 import { nowIso } from '../../utils/time';
 import type {
+  CommitOptions,
+  ConfiguredNetwork,
   IWifiProvider,
   ProviderConnectOutcome,
   WifiConnectParams,
   WifiConnectProgressStage,
+  WifiConnectSession,
   WifiLinkInfo,
   WifiScanResult,
   WifiSnapshot,
 } from '../interfaces';
 import {
+  decodeWpaString,
   parseDefaultGateway,
   parseIpAddrJson,
+  parseIwInfo,
   parseIwLink,
   parseKeyValue,
   parseResolvectlDns,
   parseWpaListNetworks,
   parseWpaScanResults,
   securityFromFlags,
+  type WpaListedNetwork,
 } from './parsers';
 
 const toHex = (s: string) => Buffer.from(s, 'utf8').toString('hex');
+const ACTIVE_STATES = ['SCANNING', 'AUTHENTICATING', 'ASSOCIATING', 'ASSOCIATED', '4WAY_HANDSHAKE', 'GROUP_HANDSHAKE'];
+
+export interface LinuxWifiOptions {
+  /** Status polling interval while connecting (tests use a few ms). */
+  pollMs?: number;
+  /** Time to wait for scan results after triggering a scan. */
+  scanWaitMs?: number;
+  /** Max time to wait for a DHCP lease after association. */
+  dhcpTimeoutMs?: number;
+}
 
 /**
- * wlan0 management through wpa_supplicant (wpa_cli) and systemd-networkd.
+ * wlan0 management through wpa_supplicant (netplan-wpa-wlan0.service) and systemd-networkd.
  *
- * NOT executed during development. Every mutating call goes through the privileged
- * helper and requires LINUX_ALLOW_SYSTEM_CHANGES=true. Read-only calls are safe.
+ * Connection lifecycle (orchestrated by WifiService):
+ *   snapshot → suspend → connect (temporary entry, nothing removed/persisted) → commit | abort+restore
  *
- * AP+STA constraint: the radio is shared with ap0, so when wlan0 associates on a channel
- * different from the AP's, the AP must follow (see WifiService + AccessPointService).
+ * Mutations go through the privileged helper and require LINUX_ALLOW_SYSTEM_CHANGES=true.
  */
 export class LinuxWifiProvider implements IWifiProvider {
   readonly interfaceName: string;
   private connectedSince: string | null = null;
   private lastBssid: string | null = null;
+  /** First time each IPv4 address was observed on wlan0 (stale-lease detection). */
+  private readonly addressSeen = new Map<string, number>();
+  private readonly pollMs: number;
+  private readonly scanWaitMs: number;
+  private readonly dhcpTimeoutMs: number;
 
   constructor(
-    private readonly runner: CommandRunner,
+    private readonly runner: ICommandRunner,
     private readonly config: AppConfig,
     private readonly logger: Logger,
+    options: LinuxWifiOptions = {},
   ) {
     this.interfaceName = config.network.wifiInterface;
+    this.pollMs = options.pollMs ?? 500;
+    this.scanWaitMs = options.scanWaitMs ?? 4000;
+    this.dhcpTimeoutMs = options.dhcpTimeoutMs ?? 20_000;
   }
 
   private assertWritable(): void {
@@ -55,7 +79,6 @@ export class LinuxWifiProvider implements IWifiProvider {
   }
 
   async initialize(): Promise<void> {
-    // Verify that the helper is reachable; failure is logged, not fatal (read-only mode still works).
     try {
       await this.runner.helper('wifi-status');
     } catch (err) {
@@ -66,37 +89,53 @@ export class LinuxWifiProvider implements IWifiProvider {
   async dispose(): Promise<void> {}
 
   async scan(signal?: AbortSignal): Promise<WifiScanResult[]> {
-    // Triggering a scan is harmless and does not change configuration.
     await this.runner.helper('wifi-scan', [], { check: false });
-    await sleep(4000, signal);
+    await sleep(this.scanWaitMs, signal);
     const { stdout } = await this.runner.helper('wifi-scan-results');
     return parseWpaScanResults(stdout);
   }
 
+  // ------------------------------------------------------------------ reads
+
   private async status(): Promise<Record<string, string>> {
     const { stdout } = await this.runner.helper('wifi-status');
-    return parseKeyValue(stdout);
+    const kv = parseKeyValue(stdout);
+    if (kv.ssid) kv.ssid = decodeWpaString(kv.ssid);
+    return kv;
   }
 
-  private async listNetworks() {
+  private async listNetworks(): Promise<WpaListedNetwork[]> {
     const { stdout } = await this.runner.helper('wifi-list-networks');
     return parseWpaListNetworks(stdout);
   }
 
-  private async findNetworkId(ssid: string): Promise<number | null> {
-    return (await this.listNetworks()).find((n) => n.ssid === ssid)?.id ?? null;
+  private async findNetworkIds(ssid: string): Promise<number[]> {
+    return (await this.listNetworks()).filter((n) => n.ssid === ssid).map((n) => n.id);
+  }
+
+  private async waitForState(predicate: (state: string) => boolean, timeoutMs: number): Promise<string> {
+    const deadline = Date.now() + timeoutMs;
+    let state = '';
+    while (Date.now() < deadline) {
+      state = (await this.status().catch(() => ({}) as Record<string, string>)).wpa_state ?? '';
+      if (predicate(state)) return state;
+      await sleep(this.pollMs);
+    }
+    return state;
   }
 
   async getLink(): Promise<WifiLinkInfo> {
-    const [status, addr, route, link, dns] = await Promise.all([
+    const [status, addr, route, link, info, dns] = await Promise.all([
       this.status().catch(() => ({}) as Record<string, string>),
       this.runner.run('/usr/bin/ip', ['-j', 'addr', 'show', 'dev', this.interfaceName], { check: false }),
       this.runner.run('/usr/bin/ip', ['-j', 'route', 'show', 'default', 'dev', this.interfaceName], { check: false }),
       this.runner.run('/usr/sbin/iw', ['dev', this.interfaceName, 'link'], { check: false }),
+      this.runner.run('/usr/sbin/iw', ['dev', this.interfaceName, 'info'], { check: false }),
       this.runner.run('/usr/bin/resolvectl', ['dns', this.interfaceName], { check: false }),
     ]);
     const ip = parseIpAddrJson(addr.stdout);
     const iw = parseIwLink(link.stdout);
+    const iwInfo = parseIwInfo(info.stdout);
     const wpaState = status.wpa_state ?? 'DISCONNECTED';
     const completed = wpaState === 'COMPLETED';
 
@@ -108,13 +147,23 @@ export class LinuxWifiProvider implements IWifiProvider {
       this.connectedSince = null;
     }
 
+    let addressAcquiredAt: string | null = null;
+    if (ip.ipv4) {
+      if (!this.addressSeen.has(ip.ipv4)) this.addressSeen.set(ip.ipv4, Date.now());
+      addressAcquiredAt = new Date(this.addressSeen.get(ip.ipv4)!).toISOString();
+    } else {
+      this.addressSeen.clear();
+    }
+
     const security: WifiSecurity | null = status.key_mgmt ? securityFromFlags(`[${status.key_mgmt}]`) : null;
+    // Physical channel first: hostapd/wpa_supplicant values can lag behind the real radio.
+    const frequency = iwInfo.frequencyMhz ?? (Number(status.freq ?? iw.frequencyMhz) || null);
     return {
-      state: completed && ip.ipv4 ? 'connected' : ['ASSOCIATING', 'ASSOCIATED', '4WAY_HANDSHAKE', 'GROUP_HANDSHAKE', 'AUTHENTICATING'].includes(wpaState) || completed ? 'connecting' : 'disconnected',
+      state: completed && ip.ipv4 ? 'connected' : completed || ACTIVE_STATES.includes(wpaState) ? 'connecting' : 'disconnected',
       macAddress: ip.macAddress ?? status.address ?? null,
       ssid: completed ? (status.ssid ?? iw.ssid) : null,
       bssid: completed ? (status.bssid ?? iw.bssid) : null,
-      frequencyMhz: completed ? Number(status.freq ?? iw.frequencyMhz) || null : null,
+      frequencyMhz: completed ? frequency : null,
       signalDbm: iw.signalDbm,
       security: completed ? security : null,
       ipAddress: ip.ipv4,
@@ -123,13 +172,68 @@ export class LinuxWifiProvider implements IWifiProvider {
       dnsServers: parseResolvectlDns(dns.stdout),
       linkSpeedMbps: iw.txBitrateMbps,
       connectedSince: this.connectedSince,
+      addressAcquiredAt,
     };
+  }
+
+  // ------------------------------------------------------------------ transaction lifecycle
+
+  async snapshot(): Promise<WifiSnapshot> {
+    this.assertWritable();
+    const [status, list, link] = await Promise.all([this.status().catch(() => ({}) as Record<string, string>), this.listNetworks(), this.getLink()]);
+    const networks: ConfiguredNetwork[] = [];
+    for (const n of list) {
+      const prio = await this.runner.helper('wifi-get-network', [String(n.id), 'priority'], { check: false });
+      const scan = await this.runner.helper('wifi-get-network', [String(n.id), 'scan_ssid'], { check: false });
+      networks.push({
+        ssid: n.ssid,
+        priority: Number(prio.stdout.trim().split('\n').pop()) || 0,
+        // select_network marks others DISABLED only in memory; TEMP-DISABLED is not a config flag.
+        enabled: !n.flags.includes('DISABLED'),
+        hidden: scan.stdout.trim().split('\n').pop() === '1',
+      });
+    }
+    const backup = await this.runner.helper('wifi-backup-config');
+    const configBackupId = backup.stdout.trim().split('\n').pop() ?? '';
+    if (!/^\d{8}T\d{6}$/.test(configBackupId)) throw Errors.provider('Helper returned an invalid Wi-Fi backup id');
+    return {
+      takenAt: nowIso(),
+      wasConnected: link.state === 'connected',
+      wpaState: status.wpa_state ?? 'UNKNOWN',
+      ssid: link.ssid,
+      bssid: link.bssid,
+      frequencyMhz: link.frequencyMhz,
+      ipAddress: link.ipAddress,
+      networks,
+      configBackupId,
+    };
+  }
+
+  async suspend(): Promise<void> {
+    this.assertWritable();
+    // `disconnect` keeps wpa_supplicant from reassociating until select_network/reconnect,
+    // so it cannot race the AP channel change.
+    await this.runner.helper('wifi-disconnect');
+    await this.waitForState((s) => s === 'DISCONNECTED' || s === 'INACTIVE' || s === 'INTERFACE_DISABLED', 5000);
+    // Remove the old lease so it can never be mistaken for the new network's address.
+    await this.runner.helper('wifi-flush-addr');
+    await this.forgetAddressesIfGone();
+  }
+
+  /**
+   * The "first seen" history is only reset once wlan0 really has no IPv4 address. If a flush
+   * silently failed, the old address keeps its old timestamp and is rejected as stale.
+   */
+  private async forgetAddressesIfGone(): Promise<void> {
+    const addr = await this.runner.run('/usr/bin/ip', ['-j', 'addr', 'show', 'dev', this.interfaceName], { check: false });
+    const ip = parseIpAddrJson(addr.stdout).ipv4;
+    if (!ip) this.addressSeen.clear();
+    else this.logger.warn('wlan0 still has an IPv4 address after flushing; it will be treated as stale', { ip });
   }
 
   private keyMgmt(security: WifiSecurity, credentialKind: string): string {
     if (security === 'open') return 'NONE';
     if (security === 'wpa3-sae') return 'SAE';
-    // WPA2/WPA3 transition networks are joined with WPA-PSK when we hold a derived PSK.
     if (security === 'wpa2-wpa3' && credentialKind === 'passphrase') return 'SAE';
     return 'WPA-PSK';
   }
@@ -137,14 +241,16 @@ export class LinuxWifiProvider implements IWifiProvider {
   async connect(params: WifiConnectParams, onProgress: (stage: WifiConnectProgressStage, message?: string) => void): Promise<ProviderConnectOutcome> {
     this.assertWritable();
     const { signal } = params;
+    const cred = params.credential;
 
-    let id = await this.findNetworkId(params.ssid);
-    if (id === null || params.credential.kind !== 'stored') {
-      if (id !== null) await this.runner.helper('wifi-remove-network', [String(id)]);
-      const cred = params.credential;
-      if (cred.kind === 'stored') {
-        return { ok: false, reason: 'connection_failed', message: 'No stored credentials for this network. Please enter the password.' };
-      }
+    let id: number;
+    if (cred.kind === 'stored') {
+      const existing = await this.findNetworkIds(params.ssid);
+      if (!existing.length) return { ok: false, reason: 'connection_failed', message: 'No stored credentials for this network. Please enter the password.' };
+      id = existing[0]!;
+    } else {
+      // Add the target NEXT TO any existing entry for this SSID. The old entry is only
+      // replaced in commit(), after authentication and DHCP have succeeded.
       const secret = cred.kind === 'psk' ? cred.pskHex : cred.kind === 'passphrase' ? cred.passphrase : '';
       const { stdout } = await this.runner.helper(
         'wifi-configure-network',
@@ -156,6 +262,7 @@ export class LinuxWifiProvider implements IWifiProvider {
     }
 
     onProgress('connecting', `Associating with ${params.ssid}`);
+    const attemptStartedAt = Date.now();
     await this.runner.helper('wifi-select-network', [String(id)]);
 
     const deadline = Date.now() + this.config.network.connectTimeoutMs;
@@ -165,15 +272,16 @@ export class LinuxWifiProvider implements IWifiProvider {
     let completedAt = 0;
 
     while (Date.now() < deadline) {
-      await sleep(500, signal);
+      await sleep(this.pollMs, signal);
       const status = await this.status().catch(() => ({}) as Record<string, string>);
       const state = status.wpa_state ?? '';
 
-      if (state === '4WAY_HANDSHAKE' || state === 'GROUP_HANDSHAKE') {
+      if (state === '4WAY_HANDSHAKE' || state === 'GROUP_HANDSHAKE' || state === 'AUTHENTICATING') {
         if (!sawHandshake) onProgress('authenticating', 'Performing WPA handshake');
         sawHandshake = true;
       }
       if (lastState.endsWith('HANDSHAKE') && (state === 'DISCONNECTED' || state === 'SCANNING')) handshakeFailures++;
+      lastState = state;
 
       const listed = (await this.listNetworks()).find((n) => n.id === id);
       if (listed?.flags.includes('TEMP-DISABLED') && sawHandshake) {
@@ -184,21 +292,23 @@ export class LinuxWifiProvider implements IWifiProvider {
       }
 
       if (state === 'COMPLETED') {
+        if (status.ssid !== params.ssid) {
+          return { ok: false, reason: 'connection_failed', message: `Associated with "${status.ssid ?? '?'}" instead of "${params.ssid}".` };
+        }
         if (!completedAt) {
           completedAt = Date.now();
           onProgress('obtaining_ip', 'Requesting an IP address via DHCP');
           await this.runner.helper('wifi-dhcp-renew', [], { check: false });
         }
         const link = await this.getLink();
-        if (link.ipAddress) {
-          if (params.persist) await this.runner.helper('wifi-save-config');
-          return { ok: true, link, providerRef: params.ssid };
+        // Only an address that appeared after this attempt started counts as a new lease.
+        if (link.ipAddress && link.addressAcquiredAt && Date.parse(link.addressAcquiredAt) >= attemptStartedAt) {
+          return { ok: true, link, session: { ssid: params.ssid, networkRef: String(id) } };
         }
-        if (Date.now() - completedAt > 20_000) {
+        if (Date.now() - completedAt > this.dhcpTimeoutMs) {
           return { ok: false, reason: 'connection_failed', message: 'Connected to the access point but no IP address was assigned (DHCP timeout).' };
         }
       }
-      lastState = state;
     }
 
     if (!sawHandshake) {
@@ -209,67 +319,114 @@ export class LinuxWifiProvider implements IWifiProvider {
     return { ok: false, reason: 'timeout', message: 'The connection attempt timed out.' };
   }
 
+  async commit(session: WifiConnectSession, options: CommitOptions, snapshot: WifiSnapshot): Promise<{ providerRef: string | null }> {
+    this.assertWritable();
+    const id = Number(session.networkRef);
+    // Replace older entries for the same SSID only now that the new one is verified.
+    for (const n of await this.listNetworks()) {
+      if (n.ssid === session.ssid && n.id !== id) await this.runner.helper('wifi-remove-network', [String(n.id)]);
+    }
+    await this.runner.helper('wifi-set-priority', [String(id), String(options.priority)]);
+    // select_network disabled every other network in memory: restore their previous state.
+    for (const n of await this.listNetworks()) {
+      if (n.id === id) continue;
+      const wasEnabled = snapshot.networks.find((s) => s.ssid === n.ssid)?.enabled ?? true;
+      await this.runner.helper(wasEnabled ? 'wifi-enable-network' : 'wifi-disable-network', [String(n.id)]);
+    }
+    // autoConnect=false cannot be applied to the *current* network without disconnecting it;
+    // it is stored in the app database and applied when the user toggles it later.
+    if (options.persist) await this.runner.helper('wifi-save-config');
+    return { providerRef: session.ssid };
+  }
+
+  async abort(): Promise<void> {
+    this.assertWritable();
+    await this.runner.helper('wifi-disconnect', [], { check: false });
+    await this.runner.helper('wifi-flush-addr', [], { check: false });
+    await this.forgetAddressesIfGone();
+  }
+
+  async restore(snapshot: WifiSnapshot): Promise<void> {
+    this.assertWritable();
+    // The config file was never saved during the attempt, but restore the root-owned backup
+    // anyway (covers partial saves) and re-read it: priorities and enabled flags come back exactly.
+    if (snapshot.configBackupId) await this.runner.helper('wifi-restore-config', [snapshot.configBackupId], { timeoutMs: 30_000 });
+    else await this.runner.helper('wifi-reconfigure');
+
+    if (snapshot.wasConnected && snapshot.ssid) {
+      const [prevId] = await this.findNetworkIds(snapshot.ssid);
+      if (prevId === undefined) throw new Error(`Previous network "${snapshot.ssid}" is missing after restoring the configuration`);
+      await this.runner.helper('wifi-select-network', [String(prevId)]);
+      // select_network disables the others again; re-enable the ones that were enabled before.
+      for (const n of await this.listNetworks()) {
+        if (n.id === prevId) continue;
+        if (snapshot.networks.find((s) => s.ssid === n.ssid)?.enabled ?? true) await this.runner.helper('wifi-enable-network', [String(n.id)]);
+      }
+      await this.runner.helper('wifi-dhcp-renew', [], { check: false });
+    } else if (ACTIVE_STATES.includes(snapshot.wpaState)) {
+      await this.runner.helper('wifi-reconnect'); // it was searching before: let it search again
+    } else {
+      await this.runner.helper('wifi-disconnect', [], { check: false }); // it was idle before
+    }
+  }
+
+  async verifyRestored(snapshot: WifiSnapshot, failedSsid: string, timeoutMs: number): Promise<{ ok: boolean; detail: string }> {
+    const before = snapshot.networks.filter((n) => n.ssid === failedSsid).length;
+    const after = (await this.listNetworks()).filter((n) => n.ssid === failedSsid).length;
+    if (after > before) return { ok: false, detail: `A temporary entry for "${failedSsid}" is still configured` };
+
+    const deadline = Date.now() + timeoutMs;
+    let link = await this.getLink();
+    let renewed = false;
+    while (Date.now() < deadline) {
+      if (snapshot.wasConnected) {
+        if (link.state === 'connected' && link.ssid === snapshot.ssid) return { ok: true, detail: `Reconnected to ${snapshot.ssid} (${link.ipAddress})` };
+        if (!renewed && link.state === 'connecting' && link.ssid === snapshot.ssid) {
+          // Associated again but no lease yet: nudge networkd once.
+          renewed = true;
+          await this.runner.helper('wifi-dhcp-renew', [], { check: false });
+        }
+      } else if (!(link.state === 'connected' && link.ssid === failedSsid)) {
+        return { ok: true, detail: 'Station back to its previous idle state' };
+      }
+      await sleep(this.pollMs);
+      link = await this.getLink();
+    }
+    return { ok: false, detail: snapshot.wasConnected ? `Previous network "${snapshot.ssid}" did not reconnect` : `Still connected to "${failedSsid}"` };
+  }
+
+  // ------------------------------------------------------------------ user actions
+
   async disconnect(): Promise<void> {
     this.assertWritable();
     await this.runner.helper('wifi-disconnect');
   }
 
-  async snapshot(): Promise<WifiSnapshot> {
-    const status = await this.status().catch(() => ({}) as Record<string, string>);
-    const networks = await this.listNetworks().catch(() => []);
-    const current = networks.find((n) => n.flags.includes('CURRENT'));
-    return {
-      ssid: current?.ssid ?? status.ssid ?? null,
-      providerRef: current?.ssid ?? null,
-      data: { networkIds: networks.map((n) => n.id), currentId: current?.id ?? null },
-    };
-  }
-
-  async restore(snapshot: WifiSnapshot): Promise<void> {
-    this.assertWritable();
-    const previousIds = new Set((snapshot.data.networkIds as number[] | undefined) ?? []);
-    // Remove networks added during the failed attempt that the user did not save.
-    for (const n of await this.listNetworks()) {
-      if (!previousIds.has(n.id)) await this.runner.helper('wifi-remove-network', [String(n.id)], { check: false });
-    }
-    const currentId = snapshot.data.currentId as number | null;
-    if (currentId !== null && currentId !== undefined) {
-      await this.runner.helper('wifi-select-network', [String(currentId)]);
-    } else {
-      await this.runner.helper('wifi-disconnect', [], { check: false });
-    }
-    // select_network temporarily disables the others; re-enable them so auto-connect keeps working.
-    await this.runner.helper('wifi-enable-network', ['all'], { check: false });
-  }
-
   async forget(ssid: string): Promise<void> {
     this.assertWritable();
-    const id = await this.findNetworkId(ssid);
-    if (id === null) return;
-    await this.runner.helper('wifi-remove-network', [String(id)]);
+    const ids = await this.findNetworkIds(ssid);
+    if (!ids.length) return;
+    for (const id of ids) await this.runner.helper('wifi-remove-network', [String(id)]);
     await this.runner.helper('wifi-save-config');
   }
 
   async setPriority(ssid: string, _ref: string | null, priority: number): Promise<void> {
     this.assertWritable();
-    const id = await this.findNetworkId(ssid);
-    if (id === null) return;
-    await this.runner.helper('wifi-set-priority', [String(id), String(priority)]);
+    const ids = await this.findNetworkIds(ssid);
+    if (!ids.length) return;
+    for (const id of ids) await this.runner.helper('wifi-set-priority', [String(id), String(priority)]);
     await this.runner.helper('wifi-save-config');
   }
 
   async setAutoConnect(ssid: string, _ref: string | null, enabled: boolean): Promise<void> {
     this.assertWritable();
-    const id = await this.findNetworkId(ssid);
-    if (id === null) return;
-    await this.runner.helper(enabled ? 'wifi-enable-network' : 'wifi-disable-network', [String(id)]);
+    const ids = await this.findNetworkIds(ssid);
+    if (!ids.length) return;
+    for (const id of ids) await this.runner.helper(enabled ? 'wifi-enable-network' : 'wifi-disable-network', [String(id)]);
     await this.runner.helper('wifi-save-config');
   }
 
-  /**
-   * TCP connect to well-known resolvers, bound to the wlan0 address so the check
-   * always reflects the external link — never the local AP network.
-   */
+  /** TCP connect bound to the wlan0 address: reflects the external link, never the local AP. */
   async probeInternet(link: WifiLinkInfo): Promise<InternetStatusDto> {
     if (link.state !== 'connected' || !link.ipAddress) return { status: 'unknown', checkedAt: nowIso(), latencyMs: null };
     for (const target of this.config.network.internetCheckTargets) {

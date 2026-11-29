@@ -6,6 +6,8 @@ import {
   parseConfigFile,
   parseDhcpRange,
   parseDnsmasqLeases,
+  parseGuardTxn,
+  parseIwInfo,
   parseIwLink,
   parseIwStationDump,
   parseJournalJson,
@@ -123,5 +125,19 @@ describe('/proc and systemd parsers', () => {
     expect(e).toHaveLength(2);
     expect(e[0]).toMatchObject({ id: 'c1', level: 'warn', source: 'hostapd', message: 'ap0: AP-DISABLED' });
     expect(e[1]).toMatchObject({ level: 'info', source: 'x.service', message: 'hi' });
+  });
+});
+
+describe('iw info and guard transaction parsers', () => {
+  it('reads the physical channel from iw dev <if> info', () => {
+    const out = 'Interface ap0\n\tifindex 4\n\taddr dc:a6:32:4b:7e:92\n\tssid Rascal-Device\n\ttype AP\n\tchannel 11 (2462 MHz), width: 20 MHz, center1: 2462 MHz\n\ttxpower 31.00 dBm';
+    expect(parseIwInfo(out)).toEqual({ type: 'AP', ssid: 'Rascal-Device', channel: 11, frequencyMhz: 2462 });
+    expect(parseIwInfo('Interface wlan0\n\ttype managed')).toMatchObject({ type: 'managed', channel: null });
+  });
+
+  it('parses txn-status output', () => {
+    expect(parseGuardTxn('none')).toBeNull();
+    const t = parseGuardTxn('KIND=wifi.connect\nID=0b8f2f8e-1111-4c4c-9d9d-123456789abc\nDEADLINE=1764417600\nWIFI_BACKUP=20261129T120000\nAP_BACKUP=-\nPREV_CHANNEL=6\nPREV_HW_MODE=g\nATTEMPTS=1');
+    expect(t).toEqual({ kind: 'wifi.connect', id: '0b8f2f8e-1111-4c4c-9d9d-123456789abc', deadlineEpoch: 1764417600, wifiBackupId: '20261129T120000', apBackupId: null, previousChannel: 6, previousHwMode: 'g', attempts: 1 });
   });
 });

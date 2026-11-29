@@ -8,7 +8,6 @@ export default defineConfig({
       '@': fileURLToPath(new URL('./src/client', import.meta.url)),
     },
   },
-  esbuild: { jsx: 'automatic' },
   test: {
     environment: 'node',
     include: ['tests/**/*.test.ts'],

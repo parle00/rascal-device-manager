@@ -56,10 +56,26 @@ rm -rf "$APP_DIR"
 mv "$STAGE" "$APP_DIR"
 chmod 0755 "$APP_DIR"
 
-# The helper is updated too (it is versioned with the app).
-install -m 0755 -o root -g root "$APP_DIR/deploy/helper/rascal-helper" /usr/local/lib/rascal-device-manager/rascal-helper
+# Root-side components are versioned with the app. Library first: the helper sources it.
+HELPER_DIR=/usr/local/lib/rascal-device-manager
+install -m 0644 -o root -g root "$APP_DIR/deploy/system/rascal-common.sh" "$HELPER_DIR/rascal-common.sh"
+install -m 0755 -o root -g root "$APP_DIR/deploy/helper/rascal-helper" "$HELPER_DIR/rascal-helper"
+install -m 0755 -o root -g root "$APP_DIR/deploy/system/rascal-network-guard" "$HELPER_DIR/rascal-network-guard"
+install -m 0644 -o root -g root "$APP_DIR/deploy/system/rascal-helper.tmpfiles" /etc/tmpfiles.d/rascal-helper.conf
+systemd-tmpfiles --create /etc/tmpfiles.d/rascal-helper.conf
+install -m 0644 -o root -g root "$APP_DIR/deploy/system/rascal-network-guard.service" /etc/systemd/system/rascal-network-guard.service
+install -m 0644 -o root -g root "$APP_DIR/deploy/system/rascal-network-guard.timer" /etc/systemd/system/rascal-network-guard.timer
 install -m 0644 -o root -g root "$APP_DIR/deploy/rascal-device-manager.service" "/etc/systemd/system/$SERVICE"
+SUDOERS_TMP="$(mktemp)"
+cp "$APP_DIR/deploy/sudoers/rascal-device-manager" "$SUDOERS_TMP"
+if visudo -cf "$SUDOERS_TMP" >/dev/null; then
+  install -m 0440 -o root -g root "$SUDOERS_TMP" /etc/sudoers.d/rascal-device-manager
+else
+  echo "WARNING: new sudoers rule failed validation; keeping the existing one" >&2
+fi
+rm -f "$SUDOERS_TMP"
 systemctl daemon-reload
+systemctl enable --now rascal-network-guard.timer >/dev/null
 systemctl start "$SERVICE" || rollback
 
 info "Waiting for $HEALTH_URL"

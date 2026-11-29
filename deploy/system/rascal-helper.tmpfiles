@@ -1,0 +1,5 @@
+# /etc/tmpfiles.d/rascal-helper.conf — root-owned runtime/state directories
+# /run is tmpfs: the AP channel override never survives a reboot.
+d /run/rascal-helper          0755 root root -
+d /var/lib/rascal-helper      0700 root root -
+d /var/lib/rascal-helper/backups 0700 root root -

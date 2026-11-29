@@ -66,6 +66,7 @@ Servisler yalnızca arayüzleri bilir. `DEVICE_MODE` değerine göre `providers/
 | `IWifiProvider` | `MockWifiProvider` — simüle edilmiş radyo ortamı ve senaryolar | `LinuxWifiProvider` — wpa_cli, iw, ip, resolvectl, TCP probe |
 | `IAccessPointProvider` | `MockAccessPointProvider` — yapılandırma SQLite'ta | `LinuxAccessPointProvider` — yönetilen hostapd kopyası, dnsmasq leases, iw station dump |
 | `ISystemProvider` | `MockSystemProvider` — Pi 4 metrikleri, sahte loglar, simüle reboot | `LinuxSystemProvider` — /proc, /sys, systemctl, journalctl |
+| `INetworkGuard` | `MockNetworkGuard` — kalıcı transaction + simüle timer | `LinuxNetworkGuard` — `txn-*` helper komutları + `rascal-network-guard` |
 
 Mock provider'lar ortak bir `MockEnvironment` paylaşır (ör. STA bağlanınca AP kanalı da değişir), bu sayede ekranlar arası tutarlılık gerçeğe yakındır.
 
@@ -78,13 +79,20 @@ operations: id, type, status, stage, message, error_code, payload, result, histo
 status: running → succeeded | failed | rolled_back | interrupted   (AP: running → awaiting_confirmation → succeeded | rolled_back)
 ```
 
-Wi-Fi bağlantı durum makinesi:
+Wi-Fi bağlantı durum makinesi (1.1.0):
 
 ```
-queued → backing_up → [aligning_channel] → connecting → authenticating → obtaining_ip → verifying_internet
-       → connected (Internet Available) | connected_no_internet (Connected Without Internet)
-hata:  incorrect_password | network_unavailable | connection_failed | timeout → rolling_back → (final: hata aşaması)
+queued → backing_up → disconnecting → [aligning_channel → verifying_ap] → connecting → authenticating → obtaining_ip
+       → verifying_connection → verifying_internet → committing → connected | connected_no_internet
+hata:  incorrect_password | network_unavailable | connection_failed | channel_alignment_failed | timeout
+       → rolling_back → [restoring_ap] → restoring_wifi → verifying_rollback → [guard_rollback] → (final: hata aşaması)
 ```
+
+Provider yaşam döngüsü: `snapshot → suspend → connect (geçici kayıt) → commit` veya `abort → restore → verifyRestored`. Sonuçta `rollbackVerified`, `rollbackIssues`, `localAccessVerified` alanları raporlanır; doğrulanamayan rollback `ROLLBACK_FAILED` kodu alır.
+
+**Bağımsız guard (`INetworkGuard`):** Her ağ işlemi başlamadan önce Node.js dışındaki root'a ait bir dosyaya transaction yazılır (`/var/lib/rascal-helper/transaction`: tür, son tarih, Wi-Fi/AP yedek ID'leri, önceki kanal). Başarılı commit veya doğrulanmış rollback transaction'ı kapatır. `rascal-network-guard.timer` her 30 saniyede süresi geçmiş transaction'ı geri alır; panel açılışta açık transaction bulursa aynı geri almayı hemen çalıştırır. Mock Mode'da `MockNetworkGuard` aynı davranışı simüle eder.
+
+**AP sağlığı:** `getHealth()` servis + yayın + AP adresi + DHCP + `iw` ile fiziksel kanalı birlikte döndürür; durum `active | degraded | restarting | inactive | error`.
 
 * Ağ değiştiren işlemler `KeyedLock('network')` ile seri hale getirilir (`409 OPERATION_IN_PROGRESS`).
 * Arka plan görevleri `TaskTracker` ile izlenir; kapanışta veritabanı kapatılmadan önce beklenir.

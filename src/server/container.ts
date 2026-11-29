@@ -71,8 +71,8 @@ export async function createContainer(config: AppConfig): Promise<AppContainer> 
   const operations = new OperationService(repositories.operations, bus, logger.child('ops'));
   const auth = new AuthService(config, repositories.users, repositories.sessions, new LoginRateLimiter(config.security.login), audit, logger.child('auth'));
   const connectivity = new ConnectivityService(providers.wifi, config.network.internetCheckIntervalMs, logger.child('internet'));
-  const accessPoint = new AccessPointService(providers.accessPoint, providers.wifi, operations, lock, audit, bus, config, logger.child('ap'), tasks);
-  const wifi = new WifiService(providers.wifi, accessPoint, repositories.savedNetworks, operations, connectivity, lock, audit, bus, config, logger.child('wifi'), tasks);
+  const accessPoint = new AccessPointService(providers.accessPoint, providers.wifi, operations, lock, audit, bus, config, logger.child('ap'), tasks, providers.guard);
+  const wifi = new WifiService(providers.wifi, accessPoint, repositories.savedNetworks, operations, connectivity, lock, audit, bus, config, logger.child('wifi'), tasks, providers.guard);
   const system = new SystemService(providers.system, operations, audit, bus, config);
   const dashboard = new DashboardService(system, wifi, accessPoint);
 
@@ -111,6 +111,7 @@ export async function initializeContainer(c: AppContainer): Promise<void> {
   c.services.operations.recoverOnStartup();
   await seedMockData(c);
   await c.services.system.initialize();
+  await c.providers.guard.initialize();
   await c.services.accessPoint.initialize();
   await c.services.wifi.initialize();
 }
@@ -121,6 +122,6 @@ export async function disposeContainer(c: AppContainer): Promise<void> {
   c.services.accessPoint.stop();
   // Let in-flight operations finish (or time out) before closing the database.
   await c.tasks.drain(5000);
-  await Promise.allSettled([c.providers.wifi.dispose(), c.providers.accessPoint.dispose(), c.providers.system.dispose()]);
+  await Promise.allSettled([c.providers.guard.dispose(), c.providers.wifi.dispose(), c.providers.accessPoint.dispose(), c.providers.system.dispose()]);
   c.db.close();
 }

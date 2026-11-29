@@ -11,6 +11,7 @@ const walk = (value: number, step: number, min: number, max: number) =>
 export interface MockServiceNames {
   apService: string;
   dhcpService: string;
+  wifiService: string;
   wifiInterface: string;
 }
 
@@ -79,19 +80,22 @@ export class MockSystemProvider implements ISystemProvider {
   async getServices(): Promise<ServiceStatusDto[]> {
     const booting = Date.now() < this.rebootingUntil;
     const since = new Date(this.env.bootedAt + 15_000).toISOString();
-    const apState: ServiceState = booting ? 'activating' : this.env.ap.state === 'active' ? 'active' : this.env.ap.state === 'restarting' ? 'activating' : 'failed';
+    const ap = this.env.ap;
+    const apState: ServiceState = booting ? 'activating' : ap.state === 'active' ? 'active' : ap.state === 'restarting' ? 'activating' : 'failed';
+    const dhcpState: ServiceState = booting ? 'activating' : ap.dhcpActive ? 'active' : ap.state === 'restarting' ? 'activating' : 'failed';
     const st = (state: ServiceState): ServiceState => (booting ? 'activating' : state);
     return [
       { name: this.names.apService, displayName: 'Access Point', description: 'hostapd on ap0 (local Wi-Fi)', state: apState, subState: apState === 'active' ? 'running' : 'start', enabled: true, since, critical: true },
-      { name: this.names.dhcpService, displayName: 'DHCP Server', description: 'dnsmasq for the local network', state: st('active'), subState: 'running', enabled: true, since, critical: true },
-      { name: `wpa_supplicant@${this.names.wifiInterface}.service`, displayName: 'Wi-Fi Client', description: `wpa_supplicant on ${this.names.wifiInterface}`, state: st('active'), subState: 'running', enabled: true, since, critical: false },
+      { name: this.names.dhcpService, displayName: 'DHCP Server', description: 'dnsmasq for the local network', state: dhcpState, subState: dhcpState === 'active' ? 'running' : 'start', enabled: true, since, critical: true },
+      { name: this.names.wifiService, displayName: 'Wi-Fi Client', description: `wpa_supplicant on ${this.names.wifiInterface}`, state: st('active'), subState: 'running', enabled: true, since, critical: false },
       { name: 'systemd-networkd.service', displayName: 'Network Manager', description: 'systemd-networkd (Netplan backend)', state: st('active'), subState: 'running', enabled: true, since, critical: true },
+      { name: 'rascal-network-guard.timer', displayName: 'Network Guard', description: 'Independent rollback & AP watchdog', state: st('active'), subState: 'waiting', enabled: true, since, critical: false },
       { name: 'rascal-device-manager.service', displayName: 'Device Manager', description: 'This management panel', state: 'active', subState: 'running', enabled: true, since, critical: true },
     ];
   }
 
   logSources(): string[] {
-    return ['kernel', 'hostapd', 'dnsmasq', 'dnsmasq-dhcp', 'wpa_supplicant', 'systemd-networkd', 'rascal-helper', 'rascal-device-manager'];
+    return ['kernel', 'hostapd', 'rascal-ap-setup', 'rascal-ap-ready', 'dnsmasq', 'dnsmasq-dhcp', 'wpa_supplicant', 'systemd-networkd', 'rascal-helper', 'rascal-network-guard', 'rascal-device-manager'];
   }
 
   async getLogs(query: LogQuery): Promise<LogEntryDto[]> {

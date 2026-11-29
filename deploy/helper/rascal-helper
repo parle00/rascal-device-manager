@@ -9,50 +9,30 @@
 # Design rules
 #   * A fixed allowlist of commands. Anything else is rejected.
 #   * Every argument is re-validated here, independently of the Node.js app.
-#   * Interface names, unit names and file paths come from this file / helper.conf,
-#     never from the caller.
-#   * Secrets (PSK, passphrases) are read from stdin, never from argv.
+#   * Interface names, unit names and file paths come from helper.conf, never from the caller.
+#   * Secrets (PSK, passphrases) are read from stdin, never from argv. No command can read
+#     a secret back (wifi-get-network has a field allowlist without psk/sae_password).
 #   * SSIDs arrive hex-encoded, so no free-form text reaches a command line.
 #   * Mutating commands require ALLOW_CHANGES=true in helper.conf (default false).
-#   * Only the managed copies under /etc/rascal-device-manager are ever edited —
-#     never the original hostapd / dnsmasq / Netplan files.
+#     Exception: restoring local access (ap-recover, service-restart, txn-rollback).
+#   * Only files under /etc/rascal-device-manager and root-owned state dirs are written.
 # =============================================================================
 set -euo pipefail
 umask 077
-export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-export LC_ALL=C
 
-CONF=/etc/rascal-device-manager/helper.conf
-WIFI_IF=wlan0
-AP_IF=ap0
-AP_SERVICE=rascal-ap.service
-DHCP_SERVICE=rascal-dhcp.service
-HOSTAPD_CONF=/etc/rascal-device-manager/hostapd-ap0.conf
-DNSMASQ_CONF=/etc/rascal-device-manager/dnsmasq-ap0.conf
-# Root-owned on purpose (not inside the app's writable state dir) to prevent symlink attacks.
-BACKUP_DIR=/var/lib/rascal-helper/backups
-ALLOW_CHANGES=false
+COMMON=/usr/local/lib/rascal-device-manager/rascal-common.sh
+[[ -f "$COMMON" && "$(stat -c '%u' "$COMMON")" == "0" ]] || { echo "rascal-helper: $COMMON missing or not owned by root" >&2; exit 2; }
+# shellcheck source=../system/rascal-common.sh
+source "$COMMON"
+RASCAL_TAG=rascal-helper
+GUARD=/usr/local/lib/rascal-device-manager/rascal-network-guard
+rascal_load_conf
 
-die() { echo "rascal-helper: $*" >&2; exit 2; }
-
-# --- read helper.conf safely (KEY=VALUE only, no sourcing) -------------------
-if [[ -r "$CONF" ]]; then
-  [[ "$(stat -c '%U' "$CONF")" == "root" ]] || die "$CONF must be owned by root"
-  while IFS='=' read -r key value; do
-    [[ "$key" =~ ^[A-Z_]+$ ]] || continue
-    value="${value%\"}"; value="${value#\"}"
-    case "$key" in
-      WIFI_IF|AP_IF) [[ "$value" =~ ^[a-zA-Z0-9_.-]{1,15}$ ]] && printf -v "$key" '%s' "$value" ;;
-      AP_SERVICE|DHCP_SERVICE) [[ "$value" =~ ^[a-zA-Z0-9@_.-]+\.service$ ]] && printf -v "$key" '%s' "$value" ;;
-      HOSTAPD_CONF|DNSMASQ_CONF) [[ "$value" =~ ^/etc/rascal-device-manager/[a-zA-Z0-9_.-]+$ ]] && printf -v "$key" '%s' "$value" ;;
-      ALLOW_CHANGES) [[ "$value" == "true" || "$value" == "false" ]] && ALLOW_CHANGES="$value" ;;
-    esac
-  done < <(grep -E '^[A-Z_]+=' "$CONF" || true)
-fi
-
-need_changes() { [[ "$ALLOW_CHANGES" == "true" ]] || die "system changes are disabled (set ALLOW_CHANGES=true in $CONF)"; }
-is_int()    { [[ "${1:-}" =~ ^[0-9]{1,5}$ ]]; }
-is_prio()   { [[ "${1:-}" =~ ^-?[0-9]{1,5}$ ]]; }
+die() { rascal_die "$@"; }
+is_int()  { rascal_is_int "$@"; }
+is_prio() { [[ "${1:-}" =~ ^-?[0-9]{1,5}$ ]]; }
+is_backup_id() { [[ "${1:-}" =~ ^[0-9]{8}T[0-9]{6}$ ]]; }
+valid_passphrase() { [[ ${#1} -ge 8 && ${#1} -le 63 && "$1" =~ ^[[:print:]]+$ ]]; }
 
 read_secret() {
   # One line from stdin, max 128 bytes. Empty if nothing was sent.
@@ -60,60 +40,56 @@ read_secret() {
   IFS= read -r -t 5 -n 128 SECRET || true
 }
 
-wpa() { wpa_cli -i "$WIFI_IF" "$@"; }
-wpa_ok() {
-  local out
-  out="$(wpa "$@" | tail -n1)"
-  [[ "$out" == "OK" ]] || die "wpa_cli $1 failed: $out"
+new_backup_id() {
+  local id
+  id="$(date -u +%Y%m%dT%H%M%S)"
+  while [[ -e "$BACKUP_DIR/$id.$1" ]]; do sleep 1; id="$(date -u +%Y%m%dT%H%M%S)"; done
+  echo "$id"
 }
 
-wait_active() {
-  local unit="$1" i
-  for i in $(seq 1 20); do
-    systemctl is-active --quiet "$unit" && return 0
-    sleep 1
-  done
-  return 1
+prune_backups() { # suffix
+  ls -1t "$BACKUP_DIR"/*."$1" 2>/dev/null | tail -n +11 | while read -r old; do rm -f "$old"; done
 }
-
-# Replace (or append) KEY=VALUE in a file; delete KEY when VALUE is the literal "__DELETE__".
-# Values are passed via the environment so awk never interprets escape sequences.
-set_kv() {
-  local file="$1" key="$2" value="$3" tmp
-  tmp="$(mktemp "${file}.XXXXXX")"
-  K="$key" V="$value" awk '
-    BEGIN { k = ENVIRON["K"]; v = ENVIRON["V"]; done = 0 }
-    index($0, k "=") == 1 { if (!done && v != "__DELETE__") print k "=" v; done = 1; next }
-    { print }
-    END { if (!done && v != "__DELETE__") print k "=" v }
-  ' "$file" > "$tmp"
-  chmod --reference="$file" "$tmp"
-  chown --reference="$file" "$tmp"
-  mv -f "$tmp" "$file"
-}
-
-get_kv() { grep -E "^$2=" "$1" | head -n1 | cut -d= -f2- || true; }
 
 managed_hostapd() {
   [[ -f "$HOSTAPD_CONF" && ! -L "$HOSTAPD_CONF" ]] || die "managed hostapd config $HOSTAPD_CONF not found (see deploy/network-integration.md)"
 }
 
-valid_passphrase() { [[ ${#1} -ge 8 && ${#1} -le 63 && "$1" =~ ^[[:print:]]+$ ]]; }
+restart_ap_and_verify() { # expected_channel (optional)
+  systemctl restart "$AP_SERVICE"
+  if ! rascal_wait_ap_healthy 25 "${1:-}"; then
+    rascal_ap_recover || true
+    rascal_wait_ap_healthy 10 "${1:-}" || die "AP not healthy after restart (${H_ISSUES% }; radio channel ${H_CHANNEL:-?}, expected ${1:-any})"
+  fi
+}
 
 cmd="${1:-}"
 shift || true
 
 case "$cmd" in
   # ---------------------------------------------------------------- read-only
-  wifi-scan)          wpa scan ;;
-  wifi-scan-results)  wpa scan_results ;;
-  wifi-status)        wpa status ;;
-  wifi-list-networks) wpa list_networks ;;
+  wifi-scan)          rascal_wpa scan ;;
+  wifi-scan-results)  rascal_wpa scan_results ;;
+  wifi-status)        rascal_wpa status ;;
+  wifi-list-networks) rascal_wpa list_networks ;;
+  wifi-get-network)
+    is_int "${1:-}" || die "invalid id"
+    [[ "${2:-}" =~ ^(priority|disabled|scan_ssid|key_mgmt|ssid)$ ]] || die "field not allowed"
+    rascal_wpa get_network "$1" "$2"
+    ;;
   ap-status)          hostapd_cli -i "$AP_IF" status ;;
+  txn-status)
+    if rascal_txn_read; then
+      printf 'KIND=%s\nID=%s\nDEADLINE=%s\nWIFI_BACKUP=%s\nAP_BACKUP=%s\nPREV_CHANNEL=%s\nPREV_HW_MODE=%s\nATTEMPTS=%s\n' \
+        "$TXN_KIND" "$TXN_ID" "$TXN_DEADLINE" "${TXN_WIFI_BACKUP:--}" "${TXN_AP_BACKUP:--}" "${TXN_PREV_CHANNEL:--}" "${TXN_PREV_HW_MODE:--}" "$TXN_ATTEMPTS"
+    else
+      echo none
+    fi
+    ;;
 
   # ---------------------------------------------------------------- station (wlan0)
   wifi-configure-network)
-    need_changes
+    rascal_need_changes
     ssid_hex="${1:-}"; key_mgmt="${2:-}"; hidden="${3:-}"; prio="${4:-}"
     [[ "$ssid_hex" =~ ^([0-9a-f]{2}){1,32}$ ]] || die "invalid ssid"
     [[ "$key_mgmt" =~ ^(NONE|WPA-PSK|SAE)$ ]] || die "invalid key_mgmt"
@@ -125,107 +101,152 @@ case "$cmd" in
       SAE)     valid_passphrase "$SECRET" || die "invalid sae password" ;;
       NONE)    SECRET="" ;;
     esac
-    id="$(wpa add_network | tail -n1)"
+    # Always a NEW entry: existing entries for the same SSID are left untouched.
+    id="$(rascal_wpa add_network | tail -n1)"
     [[ "$id" =~ ^[0-9]+$ ]] || die "add_network failed"
-    # Remove the half-configured entry if anything below fails (die → exit triggers EXIT).
-    trap 'wpa remove_network "$id" >/dev/null 2>&1 || true' EXIT
-    wpa_ok set_network "$id" ssid "$ssid_hex"          # unquoted = hex SSID
-    wpa_ok set_network "$id" key_mgmt "$key_mgmt"
+    trap 'rascal_wpa remove_network "$id" >/dev/null 2>&1 || true' EXIT
+    rascal_wpa_ok set_network "$id" ssid "$ssid_hex"          # unquoted = hex SSID
+    rascal_wpa_ok set_network "$id" key_mgmt "$key_mgmt"
     case "$key_mgmt" in
-      WPA-PSK) wpa_ok set_network "$id" psk "$SECRET" ;;   # unquoted 64-hex = raw PSK
-      SAE)     wpa_ok set_network "$id" sae_password "\"$SECRET\""
-               wpa_ok set_network "$id" ieee80211w 2 ;;
+      WPA-PSK) rascal_wpa_ok set_network "$id" psk "$SECRET" ;;   # unquoted 64-hex = raw PSK
+      SAE)     rascal_wpa_ok set_network "$id" sae_password "\"$SECRET\""
+               rascal_wpa_ok set_network "$id" ieee80211w 2 ;;
     esac
-    [[ "$hidden" == "1" ]] && wpa_ok set_network "$id" scan_ssid 1
-    wpa_ok set_network "$id" priority "$prio"
+    [[ "$hidden" == "1" ]] && rascal_wpa_ok set_network "$id" scan_ssid 1
+    rascal_wpa_ok set_network "$id" priority "$prio"
     trap - EXIT
     echo "$id"
     ;;
-  wifi-select-network)  need_changes; is_int "${1:-}" || die "invalid id"; wpa_ok select_network "$1" ;;
-  wifi-enable-network)  need_changes; [[ "${1:-}" == "all" ]] || is_int "${1:-}" || die "invalid id"; wpa_ok enable_network "$1" ;;
-  wifi-disable-network) need_changes; is_int "${1:-}" || die "invalid id"; wpa_ok disable_network "$1" ;;
-  wifi-remove-network)  need_changes; is_int "${1:-}" || die "invalid id"; wpa_ok remove_network "$1" ;;
-  wifi-set-priority)    need_changes; is_int "${1:-}" || die "invalid id"; is_prio "${2:-}" || die "invalid priority"; wpa_ok set_network "$1" priority "$2" ;;
-  wifi-save-config)     need_changes; wpa_ok save_config ;;
-  wifi-disconnect)      need_changes; wpa_ok disconnect ;;
-  wifi-reconnect)       need_changes; wpa_ok reconnect ;;
-  wifi-dhcp-renew)      need_changes; networkctl renew "$WIFI_IF" 2>/dev/null || networkctl reconfigure "$WIFI_IF" ;;
+  wifi-select-network)  rascal_need_changes; is_int "${1:-}" || die "invalid id"; rascal_wpa_ok select_network "$1" ;;
+  wifi-enable-network)  rascal_need_changes; [[ "${1:-}" == "all" ]] || is_int "${1:-}" || die "invalid id"; rascal_wpa_ok enable_network "$1" ;;
+  wifi-disable-network) rascal_need_changes; is_int "${1:-}" || die "invalid id"; rascal_wpa_ok disable_network "$1" ;;
+  wifi-remove-network)  rascal_need_changes; is_int "${1:-}" || die "invalid id"; rascal_wpa_ok remove_network "$1" ;;
+  wifi-set-priority)    rascal_need_changes; is_int "${1:-}" || die "invalid id"; is_prio "${2:-}" || die "invalid priority"; rascal_wpa_ok set_network "$1" priority "$2" ;;
+  wifi-save-config)     rascal_need_changes; rascal_wpa_ok save_config ;;
+  wifi-disconnect)      rascal_need_changes; rascal_wpa_ok disconnect ;;
+  wifi-reconnect)       rascal_need_changes; rascal_wpa_ok reconnect ;;
+  wifi-reconfigure)     rascal_need_changes; rascal_wpa_ok reconfigure ;;
+  wifi-dhcp-renew)      rascal_need_changes; networkctl renew "$WIFI_IF" 2>/dev/null || networkctl reconfigure "$WIFI_IF" ;;
+  wifi-flush-addr)      rascal_need_changes; ip -4 addr flush dev "$WIFI_IF" scope global ;;
+  wifi-backup-config)
+    rascal_need_changes; rascal_ensure_dirs
+    [[ -f "$WPA_CONF" && ! -L "$WPA_CONF" ]] || die "WPA config $WPA_CONF not found"
+    id="$(new_backup_id wpa.conf)"
+    cp -p "$WPA_CONF" "$BACKUP_DIR/$id.wpa.conf"
+    prune_backups wpa.conf
+    echo "$id"
+    ;;
+  wifi-restore-config)
+    rascal_need_changes
+    is_backup_id "${1:-}" || die "invalid backup id"
+    [[ -f "$BACKUP_DIR/$1.wpa.conf" ]] || die "backup not found"
+    cp -p "$BACKUP_DIR/$1.wpa.conf" "$WPA_CONF"
+    rascal_wpa_ok reconfigure
+    ;;
 
   # ---------------------------------------------------------------- access point (ap0)
   ap-backup)
-    need_changes; managed_hostapd
-    install -d -m 0700 -o root -g root "$BACKUP_DIR"
-    id="$(date -u +%Y%m%dT%H%M%S)"
+    rascal_need_changes; managed_hostapd; rascal_ensure_dirs
+    id="$(new_backup_id hostapd.conf)"
     cp -p "$HOSTAPD_CONF" "$BACKUP_DIR/$id.hostapd.conf"
     [[ -f "$DNSMASQ_CONF" ]] && cp -p "$DNSMASQ_CONF" "$BACKUP_DIR/$id.dnsmasq.conf"
-    # keep the 10 most recent backups
-    ls -1t "$BACKUP_DIR"/*.hostapd.conf 2>/dev/null | tail -n +11 | while read -r old; do rm -f "$old" "${old%.hostapd.conf}.dnsmasq.conf"; done
+    prune_backups hostapd.conf
     echo "$id"
     ;;
   ap-restore)
-    need_changes
-    [[ "${1:-}" =~ ^[0-9]{8}T[0-9]{6}$ ]] || die "invalid backup id"
+    rascal_need_changes
+    is_backup_id "${1:-}" || die "invalid backup id"
     [[ -f "$BACKUP_DIR/$1.hostapd.conf" ]] || die "backup not found"
     cp -p "$BACKUP_DIR/$1.hostapd.conf" "$HOSTAPD_CONF"
     [[ -f "$BACKUP_DIR/$1.dnsmasq.conf" ]] && cp -p "$BACKUP_DIR/$1.dnsmasq.conf" "$DNSMASQ_CONF"
-    systemctl restart "$AP_SERVICE"
-    systemctl restart "$DHCP_SERVICE"
-    wait_active "$AP_SERVICE" || die "$AP_SERVICE did not become active after restore"
+    systemctl restart "$DHCP_SERVICE" || true
+    restart_ap_and_verify
     ;;
   ap-update)
-    need_changes; managed_hostapd
+    rascal_need_changes; managed_hostapd; rascal_ensure_dirs
     ssid_hex="${1:-}"; security="${2:-}"; channel="${3:-}"; hw_mode="${4:-}"
     [[ "$ssid_hex" =~ ^([0-9a-f]{2}){1,32}$ ]] || die "invalid ssid"
     [[ "$security" =~ ^(open|wpa2-psk|wpa2-wpa3|wpa3-sae)$ ]] || die "invalid security"
-    is_int "$channel" || die "invalid channel"
-    [[ "$hw_mode" =~ ^[ga]$ ]] || die "invalid hw_mode"
+    rascal_valid_channel "$channel" "$hw_mode" || die "invalid channel/hw_mode"
     read_secret
     if [[ "$SECRET" == "-" || -z "$SECRET" ]]; then
-      SECRET="$(get_kv "$HOSTAPD_CONF" wpa_passphrase)"
-      [[ -n "$SECRET" ]] || SECRET="$(get_kv "$HOSTAPD_CONF" sae_password)"
+      SECRET="$(rascal_get_kv "$HOSTAPD_CONF" wpa_passphrase)"
+      [[ -n "$SECRET" ]] || SECRET="$(rascal_get_kv "$HOSTAPD_CONF" sae_password)"
     fi
     if [[ "$security" != "open" ]]; then valid_passphrase "$SECRET" || die "a valid passphrase is required"; fi
 
-    set_kv "$HOSTAPD_CONF" ssid "__DELETE__"
-    set_kv "$HOSTAPD_CONF" ssid2 "$ssid_hex"
-    set_kv "$HOSTAPD_CONF" channel "$channel"
-    set_kv "$HOSTAPD_CONF" hw_mode "$hw_mode"
+    rascal_set_kv "$HOSTAPD_CONF" ssid "__DELETE__"
+    rascal_set_kv "$HOSTAPD_CONF" ssid2 "$ssid_hex"
+    rascal_apply_channel "$channel" "$hw_mode"
     case "$security" in
       open)
-        set_kv "$HOSTAPD_CONF" wpa 0
-        for k in wpa_key_mgmt wpa_passphrase sae_password rsn_pairwise ieee80211w; do set_kv "$HOSTAPD_CONF" "$k" "__DELETE__"; done ;;
+        rascal_set_kv "$HOSTAPD_CONF" wpa 0
+        for k in wpa_key_mgmt wpa_passphrase sae_password rsn_pairwise ieee80211w; do rascal_set_kv "$HOSTAPD_CONF" "$k" "__DELETE__"; done ;;
       wpa2-psk)
-        set_kv "$HOSTAPD_CONF" wpa 2; set_kv "$HOSTAPD_CONF" wpa_key_mgmt WPA-PSK; set_kv "$HOSTAPD_CONF" rsn_pairwise CCMP
-        set_kv "$HOSTAPD_CONF" wpa_passphrase "$SECRET"
-        set_kv "$HOSTAPD_CONF" sae_password "__DELETE__"; set_kv "$HOSTAPD_CONF" ieee80211w "__DELETE__" ;;
+        rascal_set_kv "$HOSTAPD_CONF" wpa 2; rascal_set_kv "$HOSTAPD_CONF" wpa_key_mgmt WPA-PSK; rascal_set_kv "$HOSTAPD_CONF" rsn_pairwise CCMP
+        rascal_set_kv "$HOSTAPD_CONF" wpa_passphrase "$SECRET"
+        rascal_set_kv "$HOSTAPD_CONF" sae_password "__DELETE__"; rascal_set_kv "$HOSTAPD_CONF" ieee80211w "__DELETE__" ;;
       wpa2-wpa3)
-        set_kv "$HOSTAPD_CONF" wpa 2; set_kv "$HOSTAPD_CONF" wpa_key_mgmt "WPA-PSK SAE"; set_kv "$HOSTAPD_CONF" rsn_pairwise CCMP
-        set_kv "$HOSTAPD_CONF" wpa_passphrase "$SECRET"; set_kv "$HOSTAPD_CONF" sae_password "$SECRET"; set_kv "$HOSTAPD_CONF" ieee80211w 1 ;;
+        rascal_set_kv "$HOSTAPD_CONF" wpa 2; rascal_set_kv "$HOSTAPD_CONF" wpa_key_mgmt "WPA-PSK SAE"; rascal_set_kv "$HOSTAPD_CONF" rsn_pairwise CCMP
+        rascal_set_kv "$HOSTAPD_CONF" wpa_passphrase "$SECRET"; rascal_set_kv "$HOSTAPD_CONF" sae_password "$SECRET"; rascal_set_kv "$HOSTAPD_CONF" ieee80211w 1 ;;
       wpa3-sae)
-        set_kv "$HOSTAPD_CONF" wpa 2; set_kv "$HOSTAPD_CONF" wpa_key_mgmt SAE; set_kv "$HOSTAPD_CONF" rsn_pairwise CCMP
-        set_kv "$HOSTAPD_CONF" sae_password "$SECRET"; set_kv "$HOSTAPD_CONF" wpa_passphrase "__DELETE__"; set_kv "$HOSTAPD_CONF" ieee80211w 2 ;;
+        rascal_set_kv "$HOSTAPD_CONF" wpa 2; rascal_set_kv "$HOSTAPD_CONF" wpa_key_mgmt SAE; rascal_set_kv "$HOSTAPD_CONF" rsn_pairwise CCMP
+        rascal_set_kv "$HOSTAPD_CONF" sae_password "$SECRET"; rascal_set_kv "$HOSTAPD_CONF" wpa_passphrase "__DELETE__"; rascal_set_kv "$HOSTAPD_CONF" ieee80211w 2 ;;
     esac
-    systemctl restart "$AP_SERVICE"
-    wait_active "$AP_SERVICE" || die "$AP_SERVICE did not become active"
+    # An explicit channel choice becomes the default used at boot without external Wi-Fi,
+    # and is enforced for this restart via a short override.
+    rascal_write_kv_file "$DEFAULT_CHANNEL_FILE" 0600 "CHANNEL=$channel" "HW_MODE=$hw_mode"
+    rascal_override_write "$channel" "$hw_mode" 120
+    restart_ap_and_verify "$channel"
+    rascal_override_clear
     ;;
   ap-set-channel)
-    need_changes; managed_hostapd
-    is_int "${1:-}" || die "invalid channel"
-    [[ "${2:-}" =~ ^[ga]$ ]] || die "invalid hw_mode"
-    set_kv "$HOSTAPD_CONF" channel "$1"
-    set_kv "$HOSTAPD_CONF" hw_mode "$2"
-    systemctl restart "$AP_SERVICE"
-    wait_active "$AP_SERVICE" || die "$AP_SERVICE did not become active"
+    rascal_need_changes; managed_hostapd
+    channel="${1:-}"; hw_mode="${2:-}"; ttl="${3:-0}"
+    rascal_valid_channel "$channel" "$hw_mode" || die "invalid channel/hw_mode"
+    is_int "$ttl" && (( ttl <= 3600 )) || die "invalid ttl"
+    # Explicit request: the override makes rascal-ap-setup.sh use this channel instead of
+    # deriving one from wlan0 (which is disconnected during a switch) or the default.
+    (( ttl > 0 )) && rascal_override_write "$channel" "$hw_mode" "$ttl"
+    rascal_apply_channel "$channel" "$hw_mode"
+    restart_ap_and_verify "$channel"
+    ;;
+  ap-channel-clear)   rascal_override_clear ;;
+  ap-recover)
+    # Restoring local access is always allowed, even with ALLOW_CHANGES=false.
+    rascal_ap_recover || die "local access could not be restored (${H_ISSUES% })"
+    ;;
+
+  # ---------------------------------------------------------------- transactions
+  txn-begin)
+    rascal_need_changes
+    kind="${1:-}"; id="${2:-}"; deadline="${3:-}"; wifi_b="${4:-}"; ap_b="${5:-}"; prev_ch="${6:-}"; prev_hw="${7:-}"
+    [[ "$kind" =~ ^(wifi\.connect|ap\.config)$ ]] || die "invalid kind"
+    [[ "$id" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] || die "invalid id"
+    now="$(date +%s)"
+    [[ "$deadline" =~ ^[0-9]{10}$ ]] && (( deadline > now && deadline <= now + 7200 )) || die "invalid deadline"
+    [[ "$wifi_b" == "-" ]] || is_backup_id "$wifi_b" || die "invalid wifi backup id"
+    [[ "$ap_b" == "-" ]] || is_backup_id "$ap_b" || die "invalid ap backup id"
+    if [[ "$prev_ch" != "-" || "$prev_hw" != "-" ]]; then rascal_valid_channel "$prev_ch" "$prev_hw" || die "invalid previous channel"; fi
+    if rascal_txn_read && [[ "$TXN_ID" != "$id" ]]; then die "another transaction ($TXN_ID) is open"; fi
+    rascal_txn_write "$kind" "$id" "$deadline" "$wifi_b" "$ap_b" "$prev_ch" "$prev_hw" 0
+    ;;
+  txn-end)
+    [[ "${1:-}" =~ ^[0-9a-f-]{36}$ ]] || die "invalid id"
+    if rascal_txn_read && [[ "$TXN_ID" == "$1" ]]; then rascal_txn_clear; fi
+    ;;
+  txn-rollback)
+    [[ -x "$GUARD" ]] || die "$GUARD not installed"
+    exec "$GUARD" rollback
     ;;
 
   # ---------------------------------------------------------------- services & power
   service-restart)
-    [[ "${1:-}" == "$AP_SERVICE" || "${1:-}" == "$DHCP_SERVICE" ]] || die "unit not allowed"
-    # Restoring local access is always permitted, even with ALLOW_CHANGES=false.
+    [[ "${1:-}" == "$AP_SERVICE" || "${1:-}" == "$DHCP_SERVICE" || "${1:-}" == "$WIFI_SERVICE" ]] || die "unit not allowed"
     systemctl restart "$1"
     ;;
-  system-reboot)   need_changes; systemctl reboot ;;
-  system-poweroff) need_changes; systemctl poweroff ;;
+  system-reboot)   rascal_need_changes; systemctl reboot ;;
+  system-poweroff) rascal_need_changes; systemctl poweroff ;;
 
   *) die "unknown command: ${cmd:-<none>}" ;;
 esac

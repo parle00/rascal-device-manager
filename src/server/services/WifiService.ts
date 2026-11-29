@@ -15,14 +15,14 @@ import type {
 import { bandFromFrequency, frequencyToChannel, isValidWpaPassphrase, signalLevelFromDbm, signalQualityFromDbm } from '@shared/network';
 import type { AppConfig } from '../config/env';
 import type { SavedNetwork, SecretType } from '../models';
-import type { IWifiProvider, WifiCredential, WifiScanResult, WifiSnapshot } from '../providers/interfaces';
+import type { INetworkGuard, IWifiProvider, WifiCredential, WifiLinkInfo, WifiScanResult, WifiSnapshot } from '../providers/interfaces';
 import type { SavedNetworkRepository } from '../repositories/SavedNetworkRepository';
 import { TimeoutError, type KeyedLock, type TaskTracker } from '../utils/async';
 import { deriveWpaPsk } from '../utils/crypto';
 import type { EventBus } from '../utils/eventBus';
 import { Errors } from '../utils/errors';
 import type { Logger } from '../utils/logger';
-import { nowIso } from '../utils/time';
+import { isoIn, nowIso } from '../utils/time';
 import { NETWORK_LOCK, type AccessPointService } from './AccessPointService';
 import { SYSTEM_ACTOR, type ActorContext, type AuditService } from './AuditService';
 import type { ConnectivityService } from './ConnectivityService';
@@ -37,6 +37,35 @@ export function computeApImpact(channel: number, band: string, ap: { channel: nu
   if (band === '5GHz' && channel >= DFS_CHANNELS.min && channel <= DFS_CHANNELS.max) return 'unsupported';
   if (band !== ap.band) return 'band-change';
   return channel === ap.channel ? 'none' : 'channel-change';
+}
+
+/**
+ * Pure verification of a freshly joined link. An address that was present before the attempt
+ * started (stale lease) is NOT proof of success.
+ */
+export function verifyConnectedLink(
+  link: WifiLinkInfo,
+  expect: { ssid: string; bssid?: string; allowedBssids: string[]; startedAtMs: number },
+): string[] {
+  const issues: string[] = [];
+  if (link.state !== 'connected') issues.push(`station is ${link.state}`);
+  if (link.ssid !== expect.ssid) issues.push(`associated with "${link.ssid ?? 'nothing'}" instead of "${expect.ssid}"`);
+  if (expect.bssid && link.bssid && link.bssid !== expect.bssid && !expect.allowedBssids.includes(link.bssid)) {
+    issues.push(`unexpected BSSID ${link.bssid}`);
+  }
+  if (!link.ipAddress) issues.push('no IPv4 address');
+  else if (!link.addressAcquiredAt || Date.parse(link.addressAcquiredAt) < expect.startedAtMs) {
+    issues.push(`address ${link.ipAddress} was not obtained during this connection (stale lease)`);
+  }
+  return issues;
+}
+
+interface RollbackContext {
+  snapshot: WifiSnapshot | null;
+  previousRadio: { channel: number; band: ApBand } | null;
+  channelChanged: boolean;
+  /** The guard transaction is still open (closed after a verified commit or rollback). */
+  txnOpen: boolean;
 }
 
 interface ScanCache {
@@ -56,6 +85,7 @@ interface ConnectPlan {
   autoConnect: boolean;
   saved: SavedNetwork | null;
   target: { channel: number; band: ApBand } | null;
+  priority: number;
 }
 
 /**
@@ -84,14 +114,44 @@ export class WifiService {
     private readonly config: AppConfig,
     private readonly logger: Logger,
     private readonly tasks: TaskTracker,
+    private readonly guard: INetworkGuard,
   ) {}
 
   async initialize(): Promise<void> {
     await this.provider.initialize();
+    await this.recoverInterruptedTransaction();
     this.connectivity.start();
     if (this.config.network.autoConnectOnStartup) {
       // Fire and forget: startup must not block on radio operations.
       this.tasks.run(() => this.autoConnect().catch((err) => this.logger.warn('Auto-connect failed', { error: (err as Error).message })));
+    }
+  }
+
+  /**
+   * A Wi-Fi transaction that is still open at startup belongs to a process that died mid-change.
+   * Roll it back through the guard before anything else touches the radio.
+   */
+  private async recoverInterruptedTransaction(): Promise<void> {
+    const txn = await this.guard.pending().catch(() => null);
+    if (!txn || txn.kind !== 'wifi.connect') return;
+    const owner = 'startup-recovery';
+    if (!this.lock.tryAcquire(NETWORK_LOCK, owner)) return;
+    try {
+      this.logger.warn('Unfinished Wi-Fi transaction found at startup; rolling back', { id: txn.id });
+      const result = await this.guard.rollbackNow();
+      const health = await this.ap.verifyLocalAccess();
+      this.audit.record(result.ok && health.healthy ? 'wifi.connect.recovered' : 'wifi.connect.recovery_failed', SYSTEM_ACTOR, txn.previousSsid, {
+        detail: result.detail,
+        localAccess: health.healthy,
+      });
+      const op = this.operations.get(txn.id);
+      if (op && op.status === 'interrupted') {
+        this.operations.update(op.id, {
+          message: result.ok ? 'Interrupted by a restart; the previous configuration was restored by the network guard.' : `Interrupted by a restart; recovery failed: ${result.detail}`,
+        });
+      }
+    } finally {
+      this.lock.release(NETWORK_LOCK, owner);
     }
   }
 
@@ -100,7 +160,7 @@ export class WifiService {
   // -------------------------------------------------------------------------
 
   async getStatus(): Promise<WifiStatusDto> {
-    const link = await this.provider.getLink();
+    const [link, txn] = await Promise.all([this.provider.getLink(), this.guard.pending().catch(() => null)]);
     const savedNet = link.ssid ? this.saved.findBySsid(link.ssid) : null;
     const active = this.operations.active('wifi.connect')[0] ?? this.operations.active('wifi.disconnect')[0];
     const channel = link.frequencyMhz ? frequencyToChannel(link.frequencyMhz) : null;
@@ -126,6 +186,7 @@ export class WifiService {
       savedNetworkId: savedNet?.id ?? null,
       internet: link.state === 'connected' ? this.connectivity.get() : { status: 'unavailable', checkedAt: null, latencyMs: null },
       activeOperationId: active?.id ?? null,
+      networkGuard: { pending: !!txn, kind: txn?.kind ?? null, deadlineAt: txn?.deadlineAt ?? null },
     };
   }
 
@@ -271,6 +332,7 @@ export class WifiService {
       autoConnect: req.autoConnect ?? savedNet?.autoConnect ?? true,
       saved: savedNet,
       target,
+      priority: savedNet?.priority ?? this.saved.maxPriority() + 1,
     };
   }
 
@@ -286,80 +348,126 @@ export class WifiService {
     return { operationId: op.id };
   }
 
+  /**
+   * Connection flow (single radio, AP + STA on one channel):
+   *
+   *  backing_up          snapshot wlan0 (networks, priorities, enabled flags, config file) + AP radio;
+   *                      open a guard transaction (independent rollback if this process dies)
+   *  disconnecting       controlled wlan0 disconnect; auto-reconnect blocked; stale address flushed
+   *  aligning_channel    move the AP to the target channel (explicit, expiring override)
+   *  verifying_ap        broadcast + AP address + DHCP + real radio channel
+   *  connecting…         join target (temporary entry, old saved entry untouched)
+   *  verifying_connection SSID/BSSID match, fresh DHCP address, AP/STA real channels match
+   *  verifying_internet  separate from Wi-Fi association
+   *  committing          replace old entry, restore other networks' flags, save, close transaction
+   */
   private async runConnect(opId: string, plan: ConnectPlan, actor: ActorContext): Promise<void> {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(new TimeoutError('Connection timed out')), this.config.network.connectTimeoutMs);
-    let snapshot: WifiSnapshot | null = null;
-    let previousRadio: { channel: number; band: ApBand } | null = null;
+    const ctx: RollbackContext = { snapshot: null, previousRadio: null, channelChanged: false, txnOpen: false };
     const stage = (s: string, message?: string) => this.operations.update(opId, { stage: s, message: message ?? null });
+    const timeoutMs = this.config.network.connectTimeoutMs;
+    let timer: NodeJS.Timeout | undefined;
+    const controller = new AbortController();
 
     try {
-      // 1. Back up the current state so it can be restored on failure.
-      stage('backing_up', 'Saving the current configuration');
-      snapshot = await this.provider.snapshot();
-      previousRadio = await this.ap.currentRadio();
-      this.operations.update(opId, { payload: { previousSsid: snapshot.ssid, previousRadio } });
+      // 1. Backup
+      stage('backing_up', 'Saving the current Wi-Fi and access point configuration');
+      ctx.snapshot = await this.provider.snapshot();
+      ctx.previousRadio = await this.ap.currentRadio();
+      await this.guard.begin({
+        id: opId,
+        kind: 'wifi.connect',
+        deadlineAt: isoIn(timeoutMs * 2 + 120_000 + this.config.linux.guardMarginMs),
+        wifiBackupId: ctx.snapshot.configBackupId,
+        apBackupId: null,
+        previousChannel: ctx.previousRadio.channel,
+        previousBand: ctx.previousRadio.band,
+        previousSsid: ctx.snapshot.wasConnected ? ctx.snapshot.ssid : null,
+      });
+      ctx.txnOpen = true;
+      this.operations.update(opId, { payload: { previousSsid: ctx.snapshot.ssid, previousRadio: ctx.previousRadio } });
 
-      // 2. Single radio: move the AP to the target channel first. Local clients reconnect briefly.
-      if (plan.target && (plan.target.channel !== previousRadio.channel || plan.target.band !== previousRadio.band)) {
-        stage('aligning_channel', `Moving the local access point to channel ${plan.target.channel} (${plan.target.band}); local clients may briefly disconnect`);
-        await this.ap.alignChannel(plan.target.channel, plan.target.band);
-      }
+      // 2. Controlled disconnect (always: also guarantees the old address cannot be reused)
+      stage('disconnecting', ctx.snapshot.wasConnected ? `Disconnecting from ${ctx.snapshot.ssid}` : 'Preparing wlan0');
+      await this.provider.suspend();
 
-      // 3. Associate, authenticate, obtain an address.
-      const priority = plan.saved?.priority ?? this.saved.maxPriority() + 1;
-      const outcome = await this.provider.connect(
-        {
-          ssid: plan.ssid,
-          bssid: plan.bssid,
-          security: plan.security,
-          hidden: plan.hidden,
-          credential: plan.credential,
-          priority,
-          autoConnect: plan.autoConnect,
-          providerRef: plan.saved?.providerRef ?? null,
-          persist: plan.save,
-          signal: controller.signal,
-        },
-        (s, message) => stage(s, message),
-      );
-
-      if (!outcome.ok) {
-        await this.failAndRollback(opId, plan, outcome.reason, outcome.message, snapshot, previousRadio, actor);
-        return;
-      }
-
-      // 4. Make sure the AP actually matches the channel we ended up on.
-      if (outcome.link.frequencyMhz) {
-        const channel = frequencyToChannel(outcome.link.frequencyMhz);
-        const band = bandFromFrequency(outcome.link.frequencyMhz);
-        const radio = await this.ap.currentRadio();
-        if (band !== '6GHz' && (radio.channel !== channel || radio.band !== band)) {
-          stage('aligning_channel', `Aligning the local access point with channel ${channel}`);
-          await this.ap.alignChannel(channel, band);
+      // 3. Move the AP first, then verify it is healthy on the target channel
+      const target = plan.target;
+      if (target && (target.channel !== ctx.previousRadio.channel || target.band !== ctx.previousRadio.band)) {
+        stage('aligning_channel', `Moving the local access point to channel ${target.channel} (${target.band}); local clients may briefly disconnect`);
+        ctx.channelChanged = true;
+        await this.ap.alignChannel(target.channel, target.band);
+        stage('verifying_ap', 'Checking access point broadcast, address and DHCP');
+        const check = await this.ap.verifyHealth(target.channel);
+        if (!check.ok) {
+          await this.failAndRollback(opId, plan, 'channel_alignment_failed', `The access point did not come up correctly on channel ${target.channel}: ${check.issues.join('; ')}`, ctx, actor);
+          return;
         }
       }
 
-      // 5. Internet check is independent from the Wi-Fi link.
+      // 4. Join the target network (nothing removed or persisted yet)
+      const startedAt = Date.now();
+      timer = setTimeout(() => controller.abort(new TimeoutError('Connection timed out')), timeoutMs);
+      const outcome = await this.provider.connect(
+        { ssid: plan.ssid, bssid: plan.bssid, security: plan.security, hidden: plan.hidden, credential: plan.credential, priority: plan.priority, signal: controller.signal },
+        (s, message) => stage(s, message),
+      );
+      clearTimeout(timer);
+      if (!outcome.ok) {
+        await this.failAndRollback(opId, plan, outcome.reason, outcome.message, ctx, actor);
+        return;
+      }
+
+      // 5. Verify identity, fresh lease and channel compatibility
+      stage('verifying_connection', 'Verifying network identity, DHCP lease and channel');
+      const allowedBssids = this.scan.results.filter((r) => r.ssid === plan.ssid).map((r) => r.bssid);
+      const linkIssues = verifyConnectedLink(outcome.link, { ssid: plan.ssid, bssid: plan.bssid, allowedBssids, startedAtMs: startedAt });
+      if (linkIssues.length) {
+        await this.failAndRollback(opId, plan, 'connection_failed', `Connection could not be verified: ${linkIssues.join('; ')}`, ctx, actor);
+        return;
+      }
+      const staFreq = outcome.link.frequencyMhz;
+      if (staFreq) {
+        const staChannel = frequencyToChannel(staFreq);
+        const staBand = bandFromFrequency(staFreq);
+        let check = await this.ap.verifyHealth(staChannel);
+        if (!check.ok && staBand !== '6GHz' && check.health.radioChannel !== staChannel) {
+          stage('aligning_channel', `The network uses channel ${staChannel}; re-aligning the access point`);
+          ctx.channelChanged = true;
+          await this.ap.alignChannel(staChannel, staBand);
+          check = await this.ap.verifyHealth(staChannel);
+        }
+        if (!check.ok) {
+          await this.failAndRollback(opId, plan, 'channel_alignment_failed', `Access point and Wi-Fi channels are not compatible: ${check.issues.join('; ')}`, ctx, actor);
+          return;
+        }
+      }
+
+      // 6. Internet (independent from Wi-Fi association)
       stage('verifying_internet', 'Checking Internet access');
       const internet = await this.connectivity.refresh(outcome.link);
 
+      // 7. Commit
+      stage('committing', 'Saving the new configuration');
+      const { providerRef } = await this.provider.commit(outcome.session, { priority: plan.priority, autoConnect: plan.autoConnect, persist: plan.save }, ctx.snapshot);
       let savedId: number | null = plan.saved?.id ?? null;
       if (plan.save) {
-        const row = this.saved.upsert({
+        savedId = this.saved.upsert({
           ssid: plan.ssid,
           security: plan.security,
           hidden: plan.hidden,
           autoConnect: plan.autoConnect,
           secret: plan.secret.value,
           secretType: plan.secret.type,
-          providerRef: outcome.providerRef,
+          providerRef,
           lastConnectedAt: nowIso(),
-        });
-        savedId = row.id;
+        }).id;
       } else if (savedId) {
         this.saved.markConnected(savedId);
       }
+      // wlan0 is now associated on the AP's channel: normal start-up logic picks it up again.
+      await this.ap.clearChannelOverride();
+      await this.guard.end(opId);
+      ctx.txnOpen = false;
 
       const withInternet = internet.status === 'available';
       const result: WifiConnectResultDto = {
@@ -368,6 +476,9 @@ export class WifiService {
         ipAddress: outcome.link.ipAddress,
         savedNetworkId: savedId,
         rolledBack: false,
+        rollbackVerified: false,
+        rollbackIssues: [],
+        localAccessVerified: true,
         restoredSsid: null,
       };
       this.operations.finish(opId, 'succeeded', {
@@ -378,56 +489,110 @@ export class WifiService {
       this.audit.record('wifi.connect.succeeded', actor, plan.ssid, { internet: internet.status });
       this.bus.publish('wifi.status.changed', { state: 'connected', ssid: plan.ssid });
     } catch (err) {
+      clearTimeout(timer);
       const isTimeout = err instanceof TimeoutError || controller.signal.reason instanceof TimeoutError;
       const message = isTimeout ? 'The connection attempt timed out.' : `Connection failed: ${(err as Error).message}`;
       if (!isTimeout) this.logger.error('Wi-Fi connect error', { error: (err as Error).message });
-      await this.failAndRollback(opId, plan, isTimeout ? 'timeout' : 'connection_failed', message, snapshot, previousRadio, actor);
-    } finally {
-      clearTimeout(timer);
+      await this.failAndRollback(opId, plan, isTimeout ? 'timeout' : 'connection_failed', message, ctx, actor);
     }
   }
 
+  /**
+   * Rollback with verification:
+   *   disconnect target → restore AP channel → restore Wi-Fi config → verify AP address + DHCP +
+   *   broadcast → verify Wi-Fi state. If anything is not verified, the independent guard runs its
+   *   own rollback and everything is verified again. A rollback that cannot be verified is reported
+   *   as a failure (ROLLBACK_FAILED) and the guard transaction stays open so the guard retries.
+   */
   private async failAndRollback(
     opId: string,
     plan: ConnectPlan,
     reason: Exclude<WifiConnectOutcome, 'internet_available' | 'connected_without_internet'>,
     message: string,
-    snapshot: WifiSnapshot | null,
-    previousRadio: { channel: number; band: ApBand } | null,
+    ctx: RollbackContext,
     actor: ActorContext,
   ): Promise<void> {
-    this.operations.update(opId, { stage: reason, message });
-    this.operations.update(opId, { stage: 'rolling_back', message: 'Restoring the previous configuration' });
-    let restoredSsid: string | null = null;
-    try {
-      if (snapshot) {
-        await this.provider.restore(snapshot);
-        restoredSsid = snapshot.ssid;
+    const issues: string[] = [];
+    const update = (s: string, m: string) => this.operations.update(opId, { stage: s, message: m });
+    const attempt = async (label: string, fn: () => Promise<void>) => {
+      try {
+        await fn();
+      } catch (err) {
+        issues.push(`${label}: ${(err as Error).message}`);
+        this.logger.error(`Rollback step failed: ${label}`, { error: (err as Error).message });
       }
-      if (previousRadio) {
-        const radio = await this.ap.currentRadio();
-        if (radio.channel !== previousRadio.channel || radio.band !== previousRadio.band) {
-          await this.ap.alignChannel(previousRadio.channel, previousRadio.band);
-        }
+    };
+
+    update(reason, message);
+    update('rolling_back', 'Disconnecting from the target network');
+    if (ctx.snapshot) await attempt('disconnect target', () => this.provider.abort());
+
+    const prev = ctx.previousRadio;
+    if (prev) {
+      const radio = await this.ap.currentRadio().catch(() => null);
+      if (ctx.channelChanged || !radio || radio.channel !== prev.channel || radio.band !== prev.band) {
+        update('restoring_ap', `Moving the access point back to channel ${prev.channel}`);
+        await attempt('restore AP channel', () => this.ap.alignChannel(prev.channel, prev.band));
       }
-    } catch (err) {
-      this.logger.error('Wi-Fi rollback failed', { error: (err as Error).message });
     }
-    // Whatever happened, the local panel must stay reachable.
-    await this.ap.ensureLocalAccess();
+    if (ctx.snapshot) {
+      const snap = ctx.snapshot;
+      update('restoring_wifi', snap.wasConnected ? `Restoring the connection to ${snap.ssid}` : 'Restoring the previous Wi-Fi configuration');
+      await attempt('restore Wi-Fi configuration', () => this.provider.restore(snap));
+    }
+
+    update('verifying_rollback', 'Verifying access point address, DHCP and Wi-Fi state');
+    const verify = async (): Promise<{ problems: string[]; localOk: boolean }> => {
+      const problems: string[] = [];
+      const health = await this.ap.verifyLocalAccess();
+      problems.push(...health.issues.map((i) => `local access: ${i}`));
+      if (prev && health.radioChannel !== null && health.radioChannel !== prev.channel) {
+        problems.push(`AP radio is on channel ${health.radioChannel}, expected ${prev.channel}`);
+      }
+      if (ctx.snapshot) {
+        const wifi = await this.provider.verifyRestored(ctx.snapshot, plan.ssid, 20_000).catch((e: Error) => ({ ok: false, detail: e.message }));
+        if (!wifi.ok) problems.push(`Wi-Fi: ${wifi.detail}`);
+      }
+      return { problems, localOk: health.healthy };
+    };
+
+    let check = await verify();
+    let verified = issues.length === 0 && check.problems.length === 0;
+    if (!verified && ctx.txnOpen) {
+      update('guard_rollback', 'Rollback incomplete; running the independent network guard');
+      const guard = await this.guard.rollbackNow();
+      if (!guard.ok) issues.push(`guard: ${guard.detail}`);
+      check = await verify();
+      verified = guard.ok && check.problems.length === 0;
+      if (verified) ctx.txnOpen = false; // the guard closed the transaction
+    }
+    const allIssues = verified ? [] : [...issues, ...check.problems];
+
+    if (verified) {
+      await this.ap.clearChannelOverride().catch(() => undefined);
+      if (ctx.txnOpen) await this.guard.end(opId).catch(() => undefined);
+    }
     void this.connectivity.refresh().catch(() => undefined);
 
+    const restoredSsid = verified && ctx.snapshot?.wasConnected ? ctx.snapshot.ssid : null;
     const result: WifiConnectResultDto = {
       outcome: reason,
       ssid: plan.ssid,
       ipAddress: null,
       savedNetworkId: plan.saved?.id ?? null,
-      rolledBack: !!snapshot,
+      rolledBack: verified && !!ctx.snapshot,
+      rollbackVerified: verified,
+      rollbackIssues: allIssues,
+      localAccessVerified: check.localOk,
       restoredSsid,
     };
-    // Keep the failure reason as the final stage so the UI can show it.
-    this.operations.finish(opId, 'failed', { stage: reason, message, errorCode: reason.toUpperCase(), result });
-    this.audit.record('wifi.connect.failed', actor, plan.ssid, { reason, restoredSsid });
+    this.operations.finish(opId, 'failed', {
+      stage: reason,
+      message: verified ? message : `${message} The rollback could not be verified (${allIssues.join('; ')}). The network guard will keep retrying.`,
+      errorCode: verified ? reason.toUpperCase() : 'ROLLBACK_FAILED',
+      result,
+    });
+    this.audit.record(verified ? 'wifi.connect.failed' : 'wifi.connect.rollback_failed', actor, plan.ssid, { reason, restoredSsid, issues: allIssues });
   }
 
   async disconnect(actor: ActorContext): Promise<OperationStartedDto> {

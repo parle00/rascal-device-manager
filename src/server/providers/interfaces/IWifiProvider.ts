@@ -14,6 +14,7 @@ export interface WifiLinkInfo {
   macAddress: string | null;
   ssid: string | null;
   bssid: string | null;
+  /** Real operating frequency of the interface (iw), falling back to wpa_supplicant's value. */
   frequencyMhz: number | null;
   signalDbm: number | null;
   security: WifiSecurity | null;
@@ -23,13 +24,19 @@ export interface WifiLinkInfo {
   dnsServers: string[];
   linkSpeedMbps: number | null;
   connectedSince: string | null;
+  /**
+   * When the current IPv4 address was first observed. Used to reject stale addresses:
+   * an address that existed before a connection attempt started does not prove that the
+   * new network handed out a lease.
+   */
+  addressAcquiredAt: string | null;
 }
 
 /**
  * Credentials handed to a provider for one connection attempt.
  *  - psk:        64-hex PSK derived on the server (WPA/WPA2, WPA2/WPA3 transition)
  *  - passphrase: plain SAE password (WPA3-only networks require it)
- *  - stored:     reuse credentials the provider already holds for `providerRef`
+ *  - stored:     reuse credentials the provider already holds for this SSID
  */
 export type WifiCredential =
   | { kind: 'open' }
@@ -44,29 +51,52 @@ export interface WifiConnectParams {
   hidden: boolean;
   credential: WifiCredential;
   priority: number;
-  autoConnect: boolean;
-  /** Existing provider-side reference (e.g. wpa_supplicant network entry) if the network is saved. */
-  providerRef: string | null;
-  /** Whether the provider should persist the network in its own configuration on success. */
-  persist: boolean;
   signal: AbortSignal;
 }
 
 export type WifiConnectProgressStage = 'connecting' | 'authenticating' | 'obtaining_ip';
 
+/** A not-yet-committed connection: the network entry is live in memory but not persisted. */
+export interface WifiConnectSession {
+  ssid: string;
+  networkRef: string;
+}
+
 export type ProviderConnectOutcome =
-  | { ok: true; link: WifiLinkInfo; providerRef: string | null }
+  | { ok: true; link: WifiLinkInfo; session: WifiConnectSession }
   | {
       ok: false;
       reason: 'incorrect_password' | 'network_unavailable' | 'connection_failed' | 'timeout';
       message: string;
     };
 
-/** Opaque snapshot of the station configuration used for rollback. */
+/** Station-side configuration of one known network (never contains credentials). */
+export interface ConfiguredNetwork {
+  ssid: string;
+  priority: number;
+  enabled: boolean;
+  hidden: boolean;
+}
+
+/** Everything needed to put the station back exactly as it was. */
 export interface WifiSnapshot {
+  takenAt: string;
+  wasConnected: boolean;
+  /** wpa_supplicant state at snapshot time (COMPLETED, SCANNING, DISCONNECTED, …). */
+  wpaState: string;
   ssid: string | null;
-  providerRef: string | null;
-  data: Record<string, unknown>;
+  bssid: string | null;
+  frequencyMhz: number | null;
+  ipAddress: string | null;
+  networks: ConfiguredNetwork[];
+  /** Root-owned copy of the persistent supplicant configuration (restorable by the guard too). */
+  configBackupId: string | null;
+}
+
+export interface CommitOptions {
+  priority: number;
+  autoConnect: boolean;
+  persist: boolean;
 }
 
 export interface IWifiProvider {
@@ -75,16 +105,33 @@ export interface IWifiProvider {
   initialize(): Promise<void>;
   dispose(): Promise<void>;
 
-  /** Triggers a scan and resolves with fresh results. */
   scan(signal?: AbortSignal): Promise<WifiScanResult[]>;
   getLink(): Promise<WifiLinkInfo>;
 
-  connect(params: WifiConnectParams, onProgress: (stage: WifiConnectProgressStage, message?: string) => void): Promise<ProviderConnectOutcome>;
-  disconnect(): Promise<void>;
-
+  /** Full backup: link state, every network's priority/enabled flags and the config file. */
   snapshot(): Promise<WifiSnapshot>;
+  /**
+   * Controlled disconnect before switching: drops the association, keeps the supplicant from
+   * reconnecting on its own (so it cannot fight an AP channel change) and removes the stale
+   * IPv4 address so it can never be mistaken for a new lease.
+   */
+  suspend(): Promise<void>;
+  /**
+   * Joins the target network WITHOUT touching existing saved entries and without persisting.
+   * A new entry is added next to the old one; the old one is only replaced in `commit`.
+   */
+  connect(params: WifiConnectParams, onProgress: (stage: WifiConnectProgressStage, message?: string) => void): Promise<ProviderConnectOutcome>;
+  /** Makes a verified connection permanent: replaces old entries, restores other networks' flags, saves. */
+  commit(session: WifiConnectSession, options: CommitOptions, snapshot: WifiSnapshot): Promise<{ providerRef: string | null }>;
+  /** Drops the attempted connection (used at the start of a rollback). */
+  abort(): Promise<void>;
+  /** Restores configuration and association from a snapshot. Throws if it could not be applied. */
   restore(snapshot: WifiSnapshot): Promise<void>;
-  /** Removes a network from the provider's configuration (no-op if unknown). */
+  /** Checks that the restore really took effect. */
+  verifyRestored(snapshot: WifiSnapshot, failedSsid: string, timeoutMs: number): Promise<{ ok: boolean; detail: string }>;
+
+  /** User initiated disconnect. */
+  disconnect(): Promise<void>;
   forget(ssid: string, providerRef: string | null): Promise<void>;
   setPriority(ssid: string, providerRef: string | null, priority: number): Promise<void>;
   setAutoConnect(ssid: string, providerRef: string | null, enabled: boolean): Promise<void>;

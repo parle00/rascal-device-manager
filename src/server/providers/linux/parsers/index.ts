@@ -344,3 +344,54 @@ export function parseResolvectlDns(output: string): string[] {
     .split(/\s+/)
     .filter((s) => /^\d+\.\d+\.\d+\.\d+$/.test(s));
 }
+
+export interface IwInfo {
+  type: string | null;
+  ssid: string | null;
+  channel: number | null;
+  frequencyMhz: number | null;
+}
+
+/**
+ * Parses `iw dev <if> info`. The "channel" line reflects the physical radio channel, which
+ * can differ from what hostapd reports (single radio shared by ap0 and wlan0).
+ *   channel 6 (2437 MHz), width: 20 MHz, center1: 2437 MHz
+ */
+export function parseIwInfo(output: string): IwInfo {
+  const ch = output.match(/^\s*channel (\d+) \((\d+(?:\.\d+)?) MHz\)/m);
+  return {
+    type: output.match(/^\s*type (\S+)/m)?.[1] ?? null,
+    ssid: output.match(/^\s*ssid (.+)$/m)?.[1] ?? null,
+    channel: ch ? Number(ch[1]) : null,
+    frequencyMhz: ch ? Math.round(Number(ch[2])) : null,
+  };
+}
+
+export interface GuardTxnRecord {
+  kind: string;
+  id: string;
+  deadlineEpoch: number;
+  wifiBackupId: string | null;
+  apBackupId: string | null;
+  previousChannel: number | null;
+  previousHwMode: string | null;
+  attempts: number;
+}
+
+/** Parses `rascal-helper txn-status` (KEY=VALUE lines, or "none"). */
+export function parseGuardTxn(output: string): GuardTxnRecord | null {
+  if (!output.trim() || output.trim() === 'none') return null;
+  const kv = parseKeyValue(output);
+  if (!kv.ID || !kv.KIND || !kv.DEADLINE) return null;
+  const opt = (v: string | undefined) => (v && v !== '-' ? v : null);
+  return {
+    kind: kv.KIND,
+    id: kv.ID,
+    deadlineEpoch: Number(kv.DEADLINE),
+    wifiBackupId: opt(kv.WIFI_BACKUP),
+    apBackupId: opt(kv.AP_BACKUP),
+    previousChannel: opt(kv.PREV_CHANNEL) ? Number(kv.PREV_CHANNEL) : null,
+    previousHwMode: opt(kv.PREV_HW_MODE),
+    attempts: Number(kv.ATTEMPTS ?? 0),
+  };
+}

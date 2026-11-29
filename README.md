@@ -13,8 +13,9 @@ Cihaz kendi Wi-Fi ağını (`Rascal-Device`) yayınlar. Kullanıcı bu ağa bağ
 ## Özellikler
 
 - **Wi-Fi yönetimi:** tarama, arama, sinyale/isme göre sıralama, SSID/BSSID/sinyal/kanal/bant/güvenlik bilgisi, şifreli ve gizli ağlara bağlanma, bağlantıyı kesme, bağlantı detayları, adım adım bağlantı ilerlemesi (Connecting → Authenticating → Obtaining IP Address → Internet Available / Connected Without Internet / Incorrect Password / Network Unavailable / Connection Failed).
-- **Tek radyo farkındalığı:** AP + STA aynı kanalı paylaştığı için her ağda "kanal değişimi / bant değişimi / desteklenmiyor" uyarısı; AP otomatik olarak hedef kanala taşınır.
-- **Otomatik rollback:** başarısız bağlantıda önceki ağ ve AP kanalı geri yüklenir, yerel erişim doğrulanır.
+- **Tek radyo farkındalığı:** AP + STA aynı kanalı paylaştığı için her ağda "kanal değişimi / bant değişimi / desteklenmiyor" uyarısı. Kanal değişiminde sıra: yedekle → wlan0'ı kontrollü kes → AP'yi taşı → AP/IP/DHCP doğrula → bağlan → SSID/BSSID/yeni DHCP adresi/gerçek kanal doğrula → İnternet → kalıcı kaydet.
+- **Doğrulanmış rollback:** başarısız bağlantıda önceki ağ yapılandırması (öncelikler, etkin/pasif durumları dahil) ve AP kanalı geri yüklenir; AP IP, DHCP ve önceki bağlantı doğrulanır. Doğrulanamayan rollback asla başarılı raporlanmaz.
+- **Bağımsız ağ koruyucusu:** root systemd timer'ı (`rascal-network-guard`) panel çökse bile yarım kalan ağ işlemini geri alır ve yerel AP'yi ayakta tutar.
 - **Kayıtlı ağlar:** öncelik sıralama, otomatik bağlanma, son bağlantı tarihi, bağlan, unut. Şifreler API'den asla dönmez.
 - **Access Point:** SSID, şifre, güvenlik, kanal/bant, IP, alt ağ maskesi, DHCP aralığı. Bağlantıyı kesebilecek değişiklikler için **onay penceresi + otomatik geri alma**.
 - **Bağlı cihazlar:** IP, MAC, hostname, bağlantı süresi, son görülme, sinyal (bilinmeyen değerler uydurulmaz, "—" gösterilir).
@@ -55,6 +56,7 @@ Wi-Fi ekranının altındaki "Mock Mode test scenarios" panelinde de listelenir.
 | Neighbor-Network | bilinmiyor | Incorrect Password |
 | Rascal-Hidden (gizli) | `hidden-pass` | "Hidden network" ile bağlanılır |
 | Radar-Zone-5G / Corporate-WLAN | — | Desteklenmiyor (DFS kanalı / Enterprise) |
+| Rollback-Fail-Test | herhangi | Incorrect Password + rollback doğrulanamaz (ROLLBACK_FAILED); bağımsız guard sonra tamamlar |
 | Herhangi bir ağ | `wrongpassword` | Her zaman Incorrect Password |
 
 Diğer simülasyonlar: AP değişikliği onaylanmazsa geri alınır; yeniden başlatma/kapatma yalnızca loglanır (bilgisayarınız etkilenmez); sistem metrikleri ve servisler gerçekçi şekilde değişir.
@@ -78,13 +80,15 @@ Diğer simülasyonlar: AP değişikliği onaylanmazsa geri alınır; yeniden ba�
 npm test
 ```
 
-8 test dosyası, 83 test. Hepsi Mock Mode ve bellek içi SQLite ile çalışır:
+10 test dosyası, 109 test. Hiçbiri süreç başlatmaz veya cihaza erişmez:
 
 - `auth.test.ts` — giriş/çıkış, cookie bayrakları, CSRF, cross-origin reddi, rate limit, parola değiştirme ve oturum iptali, boşta kalma süresi, production'da zorunlu parola değişimi ve rastgele ilk şifre
 - `wifi.test.ts` — tarama, başarılı bağlantı ve AP kanal takibi, yanlış şifre + rollback, İnternet'siz bağlantı, ağ bulunamadı, DHCP hatası, gizli ağ, desteklenmeyen ağlar, işlem kilidi, şifrelerin yanıtlarda bulunmaması, kayıtlı ağ öncelik/otomatik bağlanma/unutma, açılışta otomatik bağlanma
 - `accessPoint.test.ts` — doğrulama, onay akışı, geri alma, zaman aşımıyla otomatik geri alma, yeniden başlatma sonrası kurtarma, STA bağlıyken kanal kilidi
 - `system.test.ts` — bilgi/kaynak/servis/log, güç işlemleri (simüle), standart hata zarfı, güvenlik başlıkları, istemci allowlist'i
-- `parsers.test.ts` — Linux araç çıktısı ayrıştırıcıları (wpa_cli, iw, dnsmasq, hostapd, /proc, systemctl, journalctl)
+- `connectFlow.test.ts` — kanal değiştirme sırası, normal açılış vs. açık kanal isteği, yanlış şifrede eski kayıtlı ağın korunması, öncelik/etkin durumlarının korunması, DHCP hatası, AP sağlıksızken iptal, rollback başarısızlığı + bağımsız guard, çökme sonrası kurtarma, eş zamanlılık, loglarda şifre olmaması, eski (stale) IP reddi
+- `linuxProviders.test.ts` — `LinuxWifiProvider`/`LinuxAccessPointProvider` simüle edilmiş wpa_supplicant/hostapd ile: kimlik doğrulamadan önce kayıt silinmemesi, commit sırası, backup'tan geri yükleme, flush başarısızken eski IP'nin reddedilmesi, `iw` gerçek kanalı, IP/DHCP eksikken "degraded"
+- `parsers.test.ts` — Linux araç çıktısı ayrıştırıcıları (wpa_cli, iw link/info, dnsmasq, hostapd, /proc, systemctl, journalctl, guard transaction)
 - `security.test.ts` — CommandRunner argüman güvenliği (süreç başlatmadan), scrypt, WPA PSK test vektörü, rate limiter, kanal etkisi kuralları
 - `client/*.test.ts` — paylaşılan ağ yardımcıları, bağlantı adımı hesaplama, form doğrulama, formatlama
 
@@ -149,7 +153,7 @@ Tüm yanıtlar `{ success, data }` veya `{ success: false, error: { code, messag
 npm ci
 npm test
 npm run build
-npm run package        # → release/rascal-device-manager-1.0.0.tar.gz
+npm run package        # → release/rascal-device-manager-1.1.0.tar.gz
 ```
 
 Cihazda derleme yapmak isterseniz `install.sh --build` kullanılabilir (Pi Zero 2 W'da önerilmez).
@@ -157,14 +161,14 @@ Cihazda derleme yapmak isterseniz `install.sh --build` kullanılabilir (Pi Zero 
 ### 2. Kurulum (Raspberry Pi üzerinde)
 
 ```bash
-tar xzf rascal-device-manager-1.0.0.tar.gz
-cd rascal-device-manager-1.0.0
+tar xzf rascal-device-manager-1.1.0.tar.gz
+cd rascal-device-manager-1.1.0
 sudo ./scripts/install.sh               # Linux Mode, sistem değişiklikleri KAPALI
 # sudo ./scripts/install.sh --mock      # cihazda yalnızca arayüzü denemek için
 # sudo ./scripts/install.sh --no-start  # servisi başlatmadan
 ```
 
-Script şunları yapar: `rascal` sistem kullanıcısı, `/opt/rascal-device-manager`, `/etc/rascal-device-manager/rascal.env` (yoksa), ayrıcalıklı helper + `helper.conf` (`ALLOW_CHANGES=false`), doğrulanmış sudoers kuralı, systemd unit. hostapd, dnsmasq, Netplan ve wpa_supplicant dosyalarına **dokunmaz**.
+Script şunları yapar: `rascal` sistem kullanıcısı, `/opt/rascal-device-manager`, `/etc/rascal-device-manager/rascal.env` (yoksa), ayrıcalıklı helper + ortak kütüphane + `helper.conf` (`ALLOW_CHANGES=false`), bağımsız `rascal-network-guard` timer'ı, doğrulanmış sudoers kuralı, systemd unit. hostapd, dnsmasq, Netplan, wpa_supplicant dosyalarına ve AP başlangıç script'lerine **dokunmaz** (güncellenmiş referans script'ler `deploy/system/` altındadır).
 
 İlk yönetici şifresi:
 
@@ -199,10 +203,12 @@ sudo systemctl restart rascal-device-manager
 
 ### 5. Güncelleme ve kaldırma
 
+> **1.0.0 kurulu cihazlar:** adım adım geçiş için [deploy/MIGRATION-1.1.md](deploy/MIGRATION-1.1.md).
+
 ```bash
 sudo ./scripts/update.sh       # yeni paket dizininden; sağlık kontrolü başarısızsa otomatik geri döner
 sudo ./scripts/uninstall.sh    # uygulamayı kaldırır, yapılandırma ve veriyi korur
-sudo ./scripts/uninstall.sh --purge   # yapılandırma, veri ve kullanıcıyı da siler
+sudo ./scripts/uninstall.sh --purge   # panel yapılandırması, veri ve kullanıcıyı da siler (ağ dosyaları korunur)
 ```
 
 ### Servis yönetimi

@@ -130,7 +130,11 @@ function ConnectivityCards({ data }: { data: DashboardSummaryDto }) {
           icon={<Radio className="h-4 w-4" />}
           title="Local access point"
           description={ap.interface}
-          actions={<Badge tone={ap.state === 'active' ? 'success' : ap.state === 'restarting' ? 'warning' : 'danger'} dot>{ap.state === 'active' ? 'Broadcasting' : ap.state === 'restarting' ? 'Restarting' : 'Down'}</Badge>}
+          actions={
+            <Badge tone={ap.state === 'active' ? 'success' : ap.state === 'restarting' || ap.state === 'degraded' ? 'warning' : 'danger'} dot title={ap.health.issues.join('; ') || undefined}>
+              {ap.state === 'active' ? 'Broadcasting' : ap.state === 'restarting' ? 'Restarting' : ap.state === 'degraded' ? 'Degraded' : 'Down'}
+            </Badge>
+          }
         />
         <CardBody>
           <KeyValue

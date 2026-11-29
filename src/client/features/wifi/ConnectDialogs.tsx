@@ -168,7 +168,7 @@ export function ConnectDialog({ network, onClose }: { network: WifiNetworkDto | 
           </div>
         </form>
       ) : flow.op ? (
-        <ConnectionProgress op={flow.op} secured={network.secured} />
+        <ConnectionProgress op={flow.op} secured={network.secured} expectChannelChange={network.apChannelImpact === 'channel-change' || network.apChannelImpact === 'band-change'} />
       ) : (
         <p className="text-sm text-muted">Starting…</p>
       )}

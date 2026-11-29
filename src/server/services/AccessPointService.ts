@@ -3,6 +3,7 @@ import type {
   AccessPointConfigUpdateRequest,
   AccessPointStatusDto,
   ApBand,
+  ApHealthDto,
   ApConfigChangeResultDto,
   ConnectedClientDto,
   PendingApChangeDto,
@@ -20,7 +21,7 @@ import {
 } from '@shared/network';
 import type { AppConfig } from '../config/env';
 import type { ApConfig } from '../models';
-import type { ApBackup, IAccessPointProvider, IWifiProvider } from '../providers/interfaces';
+import type { ApBackup, IAccessPointProvider, INetworkGuard, IWifiProvider } from '../providers/interfaces';
 import type { KeyedLock, TaskTracker } from '../utils/async';
 import type { EventBus } from '../utils/eventBus';
 import { Errors } from '../utils/errors';
@@ -83,10 +84,12 @@ export class AccessPointService {
     private readonly config: AppConfig,
     private readonly logger: Logger,
     private readonly tasks: TaskTracker,
+    private readonly guard: INetworkGuard,
   ) {}
 
   async initialize(): Promise<void> {
     await this.provider.initialize();
+    await this.recoverGuardTransaction();
     for (const op of this.operations.active('ap.config')) {
       if (op.status !== 'awaiting_confirmation') continue;
       if (isPast(op.deadlineAt)) {
@@ -99,17 +102,68 @@ export class AccessPointService {
     await this.ensureLocalAccess();
   }
 
+  /**
+   * An AP transaction left behind by a crash: if its operation is still legitimately waiting for
+   * confirmation the normal timer handles it; otherwise the guard restores the backup now.
+   */
+  private async recoverGuardTransaction(): Promise<void> {
+    const txn = await this.guard.pending().catch(() => null);
+    if (!txn || txn.kind !== 'ap.config') return;
+    const op = this.operations.get(txn.id);
+    if (op?.status === 'awaiting_confirmation' && !isPast(op.deadlineAt)) return;
+    this.logger.warn('Unfinished access point transaction found at startup; rolling back', { id: txn.id });
+    const result = await this.guard.rollbackNow();
+    this.audit.record(result.ok ? 'ap.config.recovered' : 'ap.config.recovery_failed', SYSTEM_ACTOR, null, { detail: result.detail });
+    if (op && op.status === 'awaiting_confirmation') {
+      this.operations.finish(op.id, result.ok ? 'rolled_back' : 'failed', {
+        stage: result.ok ? 'rolled_back' : 'rollback_failed',
+        message: result.ok ? 'Rolled back by the network guard after a restart' : `Recovery failed: ${result.detail}`,
+        errorCode: result.ok ? 'ROLLED_BACK' : 'ROLLBACK_FAILED',
+        deadlineAt: null,
+      });
+    }
+  }
+
   stop(): void {
     if (this.confirmTimer) clearTimeout(this.confirmTimer);
   }
 
-  /** "Restore local access": make sure hostapd/dnsmasq are running. Never throws. */
-  async ensureLocalAccess(): Promise<void> {
+  getHealth(): Promise<ApHealthDto> {
+    return this.provider.getHealth();
+  }
+
+  /**
+   * "Restore local access": checks broadcast + AP address + DHCP together, recovers if needed
+   * and returns the health *after* recovery. Never throws.
+   */
+  async verifyLocalAccess(): Promise<ApHealthDto> {
     try {
-      await this.provider.ensureUp();
+      let health = await this.provider.getHealth();
+      if (!health.healthy) {
+        this.logger.warn('Local access point unhealthy, recovering', { issues: health.issues });
+        await this.provider.ensureUp();
+        health = await this.provider.getHealth();
+      }
+      if (!health.healthy) this.logger.error('Local access could not be restored', { issues: health.issues });
+      return health;
     } catch (err) {
-      this.logger.error('Failed to ensure local access point is up', { error: (err as Error).message });
+      this.logger.error('Failed to verify local access', { error: (err as Error).message });
+      return {
+        healthy: false,
+        serviceActive: false,
+        broadcasting: false,
+        ipAssigned: false,
+        dhcpActive: false,
+        hostapdChannel: null,
+        radioChannel: null,
+        issues: [`Health check failed: ${(err as Error).message}`],
+        checkedAt: new Date().toISOString(),
+      };
     }
+  }
+
+  async ensureLocalAccess(): Promise<void> {
+    await this.verifyLocalAccess();
   }
 
   private toConfigDto(c: ApConfig): AccessPointConfigDto {
@@ -140,14 +194,14 @@ export class AccessPointService {
   }
 
   async getStatus(): Promise<AccessPointStatusDto> {
-    const [config, status, link] = await Promise.all([this.provider.getConfig(), this.provider.getStatus(), this.wifi.getLink()]);
+    const [config, status, link, health] = await Promise.all([this.provider.getConfig(), this.provider.getStatus(), this.wifi.getLink(), this.provider.getHealth()]);
     return {
       interface: this.provider.interfaceName,
-      state: status.state,
+      state: status.state === 'active' && !health.healthy ? 'degraded' : status.state,
       ssid: config.ssid,
-      channel: status.channel || config.channel,
+      channel: health.radioChannel ?? status.channel ?? config.channel,
       frequencyMhz: status.frequencyMhz,
-      band: config.band,
+      band: status.band,
       security: config.security,
       ipAddress: config.ipAddress,
       macAddress: status.macAddress,
@@ -156,6 +210,7 @@ export class AccessPointService {
       channelLockedBySta: link.state === 'connected',
       capabilities: this.provider.capabilities(),
       pendingChange: this.pendingChange(),
+      health,
     };
   }
 
@@ -163,15 +218,34 @@ export class AccessPointService {
     return this.provider.getClients();
   }
 
+  /** The channel the radio is really on (iw), not just what hostapd's config says. */
   async currentRadio(): Promise<{ channel: number; band: ApBand }> {
     const [config, status] = await Promise.all([this.provider.getConfig(), this.provider.getStatus()]);
-    return { channel: status.channel || config.channel, band: config.band };
+    const channel = status.channel || config.channel;
+    return { channel, band: status.band ?? (channel > 14 ? '5GHz' : '2.4GHz') };
   }
 
-  /** Used by WifiService (which already holds the network lock) to follow the STA channel. */
+  /**
+   * Used by WifiService (which already holds the network lock). Writes an explicit, expiring
+   * channel override so the AP start-up script does not override the requested channel.
+   */
   async alignChannel(channel: number, band: ApBand): Promise<void> {
-    await this.provider.setChannel(channel, band);
+    await this.provider.setChannel(channel, band, { override: true, ttlSeconds: 600 });
     this.bus.publish('ap.state.changed', { state: 'active' });
+  }
+
+  /** AP healthy AND physically on the expected channel. */
+  async verifyHealth(expectedChannel: number): Promise<{ ok: boolean; health: ApHealthDto; issues: string[] }> {
+    const health = await this.provider.getHealth();
+    const issues = [...health.issues];
+    if (health.radioChannel !== null && health.radioChannel !== expectedChannel) {
+      issues.push(`AP radio is on channel ${health.radioChannel}, expected ${expectedChannel}`);
+    }
+    return { ok: issues.length === 0, health, issues };
+  }
+
+  clearChannelOverride(): Promise<void> {
+    return this.provider.clearChannelOverride();
   }
 
   async updateConfig(req: AccessPointConfigUpdateRequest, actor: ActorContext): Promise<ApConfigChangeResultDto> {
@@ -240,12 +314,25 @@ export class AccessPointService {
     let backup: ApBackup | null = null;
     try {
       backup = await this.provider.backup();
+      const radio = await this.currentRadio();
+      // Recorded outside the app: if we crash from here on, the guard restores the backup.
+      const window = requiresConfirmation ? this.config.network.apConfirmTimeoutMs : 120_000;
+      await this.guard.begin({
+        id: opId,
+        kind: 'ap.config',
+        deadlineAt: isoIn(window + this.config.linux.guardMarginMs),
+        wifiBackupId: null,
+        apBackupId: backup.id,
+        previousChannel: radio.channel,
+        previousBand: radio.band,
+        previousSsid: null,
+      });
       this.operations.update(opId, { stage: 'applying', payload: { backup }, message: 'Writing configuration and restarting the access point' });
       await this.provider.applyConfig(next, changed);
 
-      this.operations.update(opId, { stage: 'verifying', message: 'Waiting for the access point to come back' });
-      const status = await this.provider.getStatus();
-      if (status.state !== 'active') throw new Error(`Access point is ${status.state} after applying changes`);
+      this.operations.update(opId, { stage: 'verifying', message: 'Checking broadcast, AP address and DHCP' });
+      const health = await this.provider.getHealth();
+      if (!health.healthy) throw new Error(`Access point unhealthy after applying changes: ${health.issues.join('; ')}`);
 
       this.bus.publish('ap.config.changed', { changedFields: changed });
       if (requiresConfirmation) {
@@ -259,6 +346,7 @@ export class AccessPointService {
         this.scheduleConfirmTimeout(opId, this.config.network.apConfirmTimeoutMs);
         return; // lock stays held until confirm/rollback
       }
+      await this.guard.end(opId);
       this.operations.finish(opId, 'succeeded', { stage: 'applied', message: 'Changes applied' });
       this.audit.record('ap.config.applied', actor, next.ssid, { changedFields: changed });
       this.lock.release(NETWORK_LOCK, opId);
@@ -280,6 +368,7 @@ export class AccessPointService {
     const pending = this.pendingChange();
     if (!pending) throw Errors.notFound('There is no pending access point change');
     if (this.confirmTimer) clearTimeout(this.confirmTimer);
+    await this.guard.end(pending.operationId);
     this.operations.finish(pending.operationId, 'succeeded', { stage: 'confirmed', message: 'Change confirmed', deadlineAt: null });
     this.audit.record('ap.config.confirmed', actor, null, { changedFields: pending.changedFields });
     this.lock.release(NETWORK_LOCK, pending.operationId);
@@ -297,14 +386,30 @@ export class AccessPointService {
     const backup = backupOverride ?? (op?.payload as ApOperationPayload | undefined)?.backup ?? null;
     this.operations.update(opId, { stage: 'rolling_back', message: reason });
     try {
-      if (backup) await this.provider.restore(backup);
-      await this.ensureLocalAccess();
+      let restoreError: string | null = null;
+      try {
+        if (backup) await this.provider.restore(backup);
+      } catch (err) {
+        restoreError = (err as Error).message;
+      }
+      let health = await this.verifyLocalAccess();
+      if ((restoreError || !health.healthy) && (await this.guard.pending())?.id === opId) {
+        // Independent second attempt by the guard (same code path it uses after a crash).
+        this.operations.update(opId, { stage: 'guard_rollback', message: 'Running the independent network guard rollback' });
+        const g = await this.guard.rollbackNow();
+        health = await this.verifyLocalAccess();
+        if (g.ok) restoreError = null;
+      }
+      if (restoreError || !health.healthy) {
+        const why = [restoreError, ...health.issues].filter(Boolean).join('; ');
+        this.logger.error('AP rollback could not be verified', { why });
+        this.operations.finish(opId, 'failed', { stage: 'rollback_failed', message: `Rollback could not be verified: ${why}. The network guard will retry.`, errorCode: 'ROLLBACK_FAILED', deadlineAt: null });
+        this.audit.record('ap.config.rollback_failed', actor, null, { reason, why });
+        return; // guard transaction intentionally kept: the guard timer retries
+      }
+      await this.guard.end(opId);
       this.operations.finish(opId, 'rolled_back', { stage: 'rolled_back', message: reason, errorCode: 'ROLLED_BACK', deadlineAt: null });
       this.audit.record('ap.config.rolled_back', actor, null, { reason });
-    } catch (err) {
-      this.logger.error('AP rollback failed', { error: (err as Error).message });
-      await this.ensureLocalAccess();
-      this.operations.finish(opId, 'failed', { stage: 'rollback_failed', message: `Rollback failed: ${(err as Error).message}`, errorCode: 'ROLLBACK_FAILED', deadlineAt: null });
     } finally {
       this.lock.release(NETWORK_LOCK, opId);
     }
