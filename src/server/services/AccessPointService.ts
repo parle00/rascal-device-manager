@@ -4,6 +4,7 @@ import type {
   AccessPointStatusDto,
   ApBand,
   ApHealthDto,
+  RadioCapabilitiesDto,
   ApConfigChangeResultDto,
   ConnectedClientDto,
   PendingApChangeDto,
@@ -243,8 +244,9 @@ export class AccessPointService {
    * Used by WifiService (which already holds the network lock). Writes an explicit, expiring
    * channel override so the AP start-up script does not override the requested channel.
    */
-  async alignChannel(channel: number, band: ApBand): Promise<void> {
-    await this.provider.setChannel(channel, band, { override: true, ttlSeconds: 600 });
+  async alignChannel(channel: number, band: ApBand, cacMs = 0): Promise<void> {
+    // Override TTL covers a DFS CAC as well, so the start-up script keeps honouring the request.
+    await this.provider.setChannel(channel, band, { override: true, ttlSeconds: 600 + Math.ceil(cacMs / 1000), cacMs });
     this.bus.publish('ap.state.changed', { state: 'active' });
   }
 
@@ -256,6 +258,10 @@ export class AccessPointService {
       issues.push(`AP radio is on channel ${health.radioChannel}, expected ${expectedChannel}`);
     }
     return { ok: issues.length === 0, health, issues };
+  }
+
+  radioCapabilities(fresh = false): Promise<RadioCapabilitiesDto> {
+    return this.provider.getRadioCapabilities(fresh);
   }
 
   clearChannelOverride(): Promise<void> {

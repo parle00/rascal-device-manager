@@ -1,5 +1,5 @@
 import type { LogEntryDto, ServiceState, ServiceStatusDto, SystemResourcesDto } from '@shared/types';
-import type { ISystemProvider, LogQuery, ProviderSystemInfo } from '../interfaces';
+import type { ISystemProvider, LogQuery, ProviderSystemInfo, ProviderTimeStatus, TimeSyncResult } from '../interfaces';
 import type { MockEnvironment } from './MockEnvironment';
 
 const LEVEL_ORDER = { debug: 0, info: 1, warn: 2, error: 3 } as const;
@@ -20,6 +20,17 @@ export class MockSystemProvider implements ISystemProvider {
   private cpu = 12;
   private memUsed = 0.95 * GiB;
   private rebootingUntil = 0;
+  /** RTC-less boot: not synchronised until chrony gets a source. */
+  readonly time = {
+    synchronized: false,
+    refTime: null as string | null,
+    /** Real-device failure mode: chronyc sources stays empty until chrony is restarted. */
+    sourcesEmptyUntilRestart: false,
+    restarts: 0,
+    bursts: 0,
+    lastBurstMono: null as number | null,
+    lastRestartMono: null as number | null,
+  };
 
   constructor(
     private readonly env: MockEnvironment,
@@ -92,6 +103,55 @@ export class MockSystemProvider implements ISystemProvider {
       { name: 'rascal-network-guard.timer', displayName: 'Network Guard', description: 'Independent rollback & AP watchdog', state: st('active'), subState: 'waiting', enabled: true, since, critical: false },
       { name: 'rascal-device-manager.service', displayName: 'Device Manager', description: 'This management panel', state: 'active', subState: 'running', enabled: true, since, critical: true },
     ];
+  }
+
+  async getTimeStatus(): Promise<ProviderTimeStatus> {
+    return {
+      timezone: 'Europe/Istanbul',
+      ntpService: 'active',
+      synchronized: this.time.synchronized,
+      chrony: {
+        installed: true,
+        stratum: this.time.synchronized ? 2 : 0,
+        leapStatus: this.time.synchronized ? 'Normal' : 'Not synchronised',
+        sources: this.time.sourcesEmptyUntilRestart ? 0 : 4,
+      },
+      refTime: this.time.refTime,
+    };
+  }
+
+  /** Mirrors rascal_time_sync in rascal-common.sh (same rate limits, monotonic). */
+  async syncTime(reason: string): Promise<TimeSyncResult> {
+    const t = this.time;
+    if (t.synchronized) return { result: 'synced', synchronized: true, detail: 'already synchronised' };
+    const st = this.env.station;
+    const online = !!st.network && !!st.ipAddress && !this.env.faults.internetDown;
+    if (!online) return { result: 'no-network', synchronized: false, detail: 'no default route via wlan0' };
+    const now = this.env.clock.monoNow();
+    if (t.lastBurstMono !== null && now - t.lastBurstMono < 60_000 / this.env.speed) {
+      return { result: 'rate-limited', synchronized: false, detail: 'burst recently requested' };
+    }
+    t.lastBurstMono = now;
+    t.bursts++;
+    this.env.log('chronyd', 'info', `chronyc online/refresh/burst 4/4 (${reason})`);
+    await this.env.delay(800);
+    if (!t.sourcesEmptyUntilRestart) {
+      t.synchronized = true;
+      t.refTime = new Date().toISOString();
+      this.env.log('chronyd', 'info', 'Selected source (NTS) — System clock wrong by 4147200 seconds, adjustment started');
+      return { result: 'burst', synchronized: true, detail: 'synchronised after burst' };
+    }
+    if (t.lastRestartMono !== null && now - t.lastRestartMono < 1_800_000 / this.env.speed) {
+      return { result: 'pending', synchronized: false, detail: 'sources empty; restart rate-limited' };
+    }
+    t.lastRestartMono = now;
+    t.restarts++;
+    this.env.log('rascal-helper', 'warn', 'chrony has no sources — restarting chrony.service (rate-limited)');
+    await this.env.delay(1200);
+    t.sourcesEmptyUntilRestart = false;
+    t.synchronized = true;
+    t.refTime = new Date().toISOString();
+    return { result: 'restarted', synchronized: true, detail: 'synchronised after chrony restart' };
   }
 
   logSources(): string[] {

@@ -82,6 +82,12 @@ const EnvSchema = z.object({
   AP_CONFIRM_TIMEOUT_SECONDS: int(120, 1, 900),
   AUTO_CONNECT_ON_STARTUP: bool(true),
   INTERNET_CHECK_TARGETS: csv,
+  /** Probe list, e.g. "tcp:1.1.1.1:443,tcp:8.8.8.8:443,dns:connectivity-check.ubuntu.com,https:https://example.com/". */
+  INTERNET_PROBES: csv,
+  WIFI_DFS_MAX_CAC_SECONDS: int(120, 0, 1200),
+  /** shared = one radio for AP+STA (Raspberry Pi), dual = independent radios (future). */
+  WIFI_RADIO_MODE: z.enum(['shared', 'dual']).optional().default('shared'),
+  TIME_SYNC_ENABLED: bool(true),
   INTERNET_CHECK_INTERVAL_SECONDS: int(30, 5, 3600),
 
   // --- linux mode only ---
@@ -92,11 +98,17 @@ const EnvSchema = z.object({
   LINUX_DNSMASQ_CONFIG: z.string().optional().default('/etc/rascal-device-manager/dnsmasq-ap0.conf'),
   LINUX_DHCP_LEASES_FILE: z.string().optional().default('/var/lib/misc/dnsmasq.leases'),
   LINUX_WPA_CONFIG: z.string().optional().default('/etc/rascal-device-manager/wpa-wlan0.conf'),
+  LINUX_WPA_CTRL: z.string().regex(/^\/run\/[a-zA-Z0-9_./-]+$/).optional().default('/run/wpa_supplicant'),
+  LINUX_HOSTAPD_CTRL: z.string().regex(/^\/(var\/)?run\/[a-zA-Z0-9_./-]+$/).optional().default('/run/hostapd'),
+  /** Read wpa_cli/hostapd_cli status directly through the control sockets (no sudo per poll). */
+  LINUX_DIRECT_STATUS_READS: bool(true),
   /** Extra time the independent guard waits after the app's own deadline before it intervenes. */
   GUARD_MARGIN_SECONDS: int(90, 10, 3600),
 
   // --- mock mode only ---
   MOCK_SPEED: z.coerce.number().min(0.001).max(100).optional().default(1),
+  /** Simulated radio: bcm43455 (DFS offload, like the Pi 4) or no-dfs. */
+  MOCK_RADIO_PROFILE: z.enum(['bcm43455', 'no-dfs']).optional().default('bcm43455'),
 });
 
 export interface AppConfig {
@@ -137,6 +149,10 @@ export interface AppConfig {
     apConfirmTimeoutMs: number;
     autoConnectOnStartup: boolean;
     internetCheckTargets: { host: string; port: number }[];
+    internetProbes: InternetProbeSpec[];
+    dfsMaxCacSeconds: number;
+    radioMode: 'shared' | 'dual';
+    timeSyncEnabled: boolean;
     internetCheckIntervalMs: number;
   };
   linux: {
@@ -147,9 +163,12 @@ export interface AppConfig {
     dnsmasqConfig: string;
     dhcpLeasesFile: string;
     wpaConfig: string;
+    wpaCtrl: string;
+    hostapdCtrl: string;
+    directStatusReads: boolean;
     guardMarginMs: number;
   };
-  mock: { speed: number };
+  mock: { speed: number; radioProfile: 'bcm43455' | 'no-dfs' };
 }
 
 /** Per-stage time budgets in milliseconds (measured with the monotonic clock). */
@@ -163,7 +182,39 @@ export interface ConnectBudgets {
   totalMs: number;
 }
 
+export type InternetProbeSpec =
+  | { kind: 'tcp'; host: string; port: number }
+  | { kind: 'dns'; name: string }
+  | { kind: 'https'; url: string };
+
 export class ConfigError extends Error {}
+
+function parseProbes(values: string[], legacy: { host: string; port: number }[], legacySet: boolean): InternetProbeSpec[] {
+  if (!values.length) {
+    // Legacy INTERNET_CHECK_TARGETS (host:port) are still honoured as TCP probes.
+    if (legacySet) return legacy.map((t) => ({ kind: 'tcp', host: t.host, port: t.port }));
+    return [
+      { kind: 'tcp', host: '1.1.1.1', port: 443 },
+      { kind: 'tcp', host: '8.8.8.8', port: 443 },
+      { kind: 'tcp', host: '9.9.9.9', port: 53 },
+      { kind: 'dns', name: 'connectivity-check.ubuntu.com' },
+    ];
+  }
+  return values.map((v) => {
+    const [kind, ...rest] = v.split(':');
+    const body = rest.join(':');
+    if (kind === 'tcp') {
+      const idx = body.lastIndexOf(':');
+      const host = body.slice(0, idx);
+      const port = Number(body.slice(idx + 1));
+      if (!host || !Number.isInteger(port) || port < 1 || port > 65535) throw new ConfigError(`Invalid INTERNET_PROBES entry: ${v}`);
+      return { kind: 'tcp', host, port };
+    }
+    if (kind === 'dns' && /^[a-z0-9.-]+$/i.test(body)) return { kind: 'dns', name: body };
+    if (kind === 'https' && /^https:\/\//.test(body)) return { kind: 'https', url: body };
+    throw new ConfigError(`Invalid INTERNET_PROBES entry: ${v}`);
+  });
+}
 
 function parseTargets(values: string[]): { host: string; port: number }[] {
   const list = values.length ? values : ['1.1.1.1:53', '8.8.8.8:53', '9.9.9.9:53'];
@@ -242,6 +293,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, overrides: Part
       apConfirmTimeoutMs: e.AP_CONFIRM_TIMEOUT_SECONDS * 1000,
       autoConnectOnStartup: e.AUTO_CONNECT_ON_STARTUP,
       internetCheckTargets: parseTargets(e.INTERNET_CHECK_TARGETS),
+      internetProbes: parseProbes(e.INTERNET_PROBES, parseTargets(e.INTERNET_CHECK_TARGETS), e.INTERNET_CHECK_TARGETS.length > 0),
+      dfsMaxCacSeconds: e.WIFI_DFS_MAX_CAC_SECONDS,
+      radioMode: e.WIFI_RADIO_MODE,
+      timeSyncEnabled: e.TIME_SYNC_ENABLED,
       internetCheckIntervalMs: e.INTERNET_CHECK_INTERVAL_SECONDS * 1000,
     },
     linux: {
@@ -252,8 +307,11 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, overrides: Part
       dnsmasqConfig: e.LINUX_DNSMASQ_CONFIG,
       dhcpLeasesFile: e.LINUX_DHCP_LEASES_FILE,
       wpaConfig: e.LINUX_WPA_CONFIG,
+      wpaCtrl: e.LINUX_WPA_CTRL,
+      hostapdCtrl: e.LINUX_HOSTAPD_CTRL,
+      directStatusReads: e.LINUX_DIRECT_STATUS_READS,
       guardMarginMs: e.GUARD_MARGIN_SECONDS * 1000,
     },
-    mock: { speed: e.MOCK_SPEED },
+    mock: { speed: e.MOCK_SPEED, radioProfile: e.MOCK_RADIO_PROFILE },
   };
 }

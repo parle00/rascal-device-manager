@@ -1,9 +1,11 @@
 import fs from 'node:fs/promises';
-import type { ApBand, ApCapabilitiesDto, ApHealthDto, ApSecurity, ConnectedClientDto } from '@shared/types';
+import type { ApBand, ApCapabilitiesDto, ApHealthDto, ApSecurity, ConnectedClientDto, RadioCapabilitiesDto } from '@shared/types';
+import { buildChannels } from '../../services/channelPolicy';
 import { channelToFrequency, prefixToMask } from '@shared/network';
 import type { AppConfig } from '../../config/env';
 import type { ApConfig } from '../../models';
-import type { ICommandRunner } from '../../utils/commandRunner';
+import type { CommandResult, ICommandRunner } from '../../utils/commandRunner';
+import { Coalescer } from '../../utils/coalesce';
 import { Errors } from '../../utils/errors';
 import type { Logger } from '../../utils/logger';
 import { nowIso } from '../../utils/time';
@@ -11,7 +13,7 @@ import type { ApBackup, ApRuntimeStatus, IAccessPointProvider, SetChannelOptions
 
 /** Written by rascal-network-guard (root, world-readable). */
 const GUARD_STATE_FILE = '/run/rascal-helper/guard.state';
-import { hostapdSsid, parseConfigFile, parseDhcpRange, parseDnsmasqLeases, parseIpAddrJson, parseIwInfo, parseIwStationDump, parseKeyValue } from './parsers';
+import { hostapdSsid, parseConfigFile, parseDhcpRange, parseDnsmasqLeases, parseIpAddrJson, parseIwInfo, parseIwPhy, parseIwReg, parseIwStationDump, parseKeyValue, parseWiphy } from './parsers';
 
 function securityFromHostapd(conf: Record<string, string>): ApSecurity {
   const wpa = conf.wpa ?? '0';
@@ -34,6 +36,25 @@ function securityFromHostapd(conf: Record<string, string>): ApSecurity {
 export class LinuxAccessPointProvider implements IAccessPointProvider {
   readonly interfaceName: string;
   private managedConfigAvailable = false;
+  private radioCache: { at: number; value: RadioCapabilitiesDto } | null = null;
+  readonly reads = new Coalescer();
+  private directHostapd: boolean | null = null;
+
+  /** hostapd_cli status, directly via the control socket when permitted, else via the helper. Coalesced. */
+  private apStatus(): Promise<CommandResult> {
+    return this.reads.run('ap-status', 900, async () => {
+      if (this.config.linux.directStatusReads && this.directHostapd !== false) {
+        const r = await this.runner.run('/usr/sbin/hostapd_cli', ['-p', this.config.linux.hostapdCtrl, '-i', this.interfaceName, 'status'], { check: false, timeoutMs: 5000 }).catch(() => null);
+        if (r && r.exitCode === 0 && /^state=/m.test(r.stdout)) {
+          this.directHostapd = true;
+          return r;
+        }
+        if (this.directHostapd === null) this.logger.info('hostapd control socket not accessible to the service user; status reads use the helper');
+        this.directHostapd = false;
+      }
+      return this.runner.helper('ap-status', [], { check: false });
+    });
+  }
 
   constructor(
     private readonly runner: ICommandRunner,
@@ -60,6 +81,42 @@ export class LinuxAccessPointProvider implements IAccessPointProvider {
   }
 
   async dispose(): Promise<void> {}
+
+  /**
+   * Dynamic radio capabilities: `iw dev <if> info` → wiphy → `iw phy <phy> info` (channels,
+   * disabled / No-IR / radar flags, DFS state, CAC time, DFS_OFFLOAD, channel_switch, interface
+   * combinations) and `iw reg get` (country / DFS region). All read-only, no root needed.
+   */
+  async getRadioCapabilities(fresh = false): Promise<RadioCapabilitiesDto> {
+    const now = performance.now();
+    if (!fresh && this.radioCache && now - this.radioCache.at < 60_000) return this.radioCache.value;
+    const n = this.config.network;
+    const devInfo = await this.runner.run('/usr/sbin/iw', ['dev', n.wifiInterface, 'info'], { check: false });
+    const phy = parseWiphy(devInfo.stdout) ?? parseWiphy((await this.runner.run('/usr/sbin/iw', ['dev', this.interfaceName, 'info'], { check: false })).stdout);
+    const [phyOut, regOut] = await Promise.all([
+      phy ? this.runner.run('/usr/sbin/iw', ['phy', phy, 'info'], { check: false }) : this.runner.run('/usr/sbin/iw', ['list'], { check: false }),
+      this.runner.run('/usr/sbin/iw', ['reg', 'get'], { check: false }),
+    ]);
+    const info = parseIwPhy(phyOut.stdout);
+    const reg = parseIwReg(regOut.stdout);
+    const base = { dfsOffload: info.dfsOffload, country: reg.country, dfsMaxCacSeconds: n.dfsMaxCacSeconds };
+    const value: RadioCapabilitiesDto = {
+      phy: phy ?? info.phy,
+      country: reg.country,
+      dfsRegion: reg.dfsRegion,
+      dfsOffload: info.dfsOffload,
+      channelSwitch: info.channelSwitch,
+      maxConcurrentChannels: n.radioMode === 'dual' ? Math.max(2, info.maxConcurrentChannels) : info.maxConcurrentChannels,
+      mode: n.radioMode,
+      dfsMaxCacSeconds: n.dfsMaxCacSeconds,
+      channels: buildChannels(info.channels, base),
+      detectedAt: nowIso(),
+      source: info.channels.length ? 'iw' : 'fallback',
+    };
+    if (!info.channels.length) this.logger.warn('Could not read radio capabilities from iw; DFS channels will be treated as unsupported');
+    this.radioCache = { at: now, value };
+    return value;
+  }
 
   capabilities(): ApCapabilitiesDto {
     const writable = this.config.linux.allowSystemChanges && this.managedConfigAvailable;
@@ -91,7 +148,7 @@ export class LinuxAccessPointProvider implements IAccessPointProvider {
   async getStatus(): Promise<ApRuntimeStatus> {
     const [health, status, addr, conf] = await Promise.all([
       this.getHealth(),
-      this.runner.helper('ap-status', [], { check: false }),
+      this.apStatus(),
       this.runner.run('/usr/bin/ip', ['-j', 'addr', 'show', 'dev', this.interfaceName], { check: false }),
       fs.readFile(this.config.linux.hostapdConfig, 'utf8').catch(() => ''),
     ]);
@@ -114,12 +171,16 @@ export class LinuxAccessPointProvider implements IAccessPointProvider {
    * address (assigned by rascal-ap-ready.sh) and DHCP must run. The radio channel comes from
    * iw because hostapd's own value can differ from the physical channel.
    */
-  async getHealth(): Promise<ApHealthDto> {
+  getHealth(): Promise<ApHealthDto> {
+    return this.reads.run('health', 900, () => this.readHealth());
+  }
+
+  private async readHealth(): Promise<ApHealthDto> {
     const n = this.config.network;
     const [svc, dhcp, hostapd, info, addr, conf, guardState] = await Promise.all([
       this.runner.run('/usr/bin/systemctl', ['is-active', n.apService], { check: false }),
       this.runner.run('/usr/bin/systemctl', ['is-active', n.dhcpService], { check: false }),
-      this.runner.helper('ap-status', [], { check: false }),
+      this.apStatus(),
       this.runner.run('/usr/sbin/iw', ['dev', this.interfaceName, 'info'], { check: false }),
       this.runner.run('/usr/bin/ip', ['-j', 'addr', 'show', 'dev', this.interfaceName], { check: false }),
       fs.readFile(this.config.linux.hostapdConfig, 'utf8').catch(() => ''),
@@ -130,7 +191,11 @@ export class LinuxAccessPointProvider implements IAccessPointProvider {
     const ip = parseIpAddrJson(addr.stdout);
     const serviceState = svc.stdout.trim();
     const serviceActive = serviceState === 'active';
-    const broadcasting = kv.state === 'ENABLED' || (iw.type === 'AP' && iw.channel !== null);
+    // AP-ENABLED is the only proof of broadcasting. state=DFS means a Channel Availability Check
+    // is running (no transmissions yet). iw is used only when hostapd_cli is unusable.
+    const hostapdUsable = hostapd.exitCode === 0 && !!kv.state;
+    const cac = hostapdUsable && kv.state === 'DFS';
+    const broadcasting = hostapdUsable ? kv.state === 'ENABLED' : iw.type === 'AP' && iw.channel !== null;
     const ipAssigned = ip.ipv4 === n.apAddress && ip.prefixLength === n.apPrefixLength;
     const dhcpActive = dhcp.stdout.trim() === 'active';
     const hostapdChannel = kv.channel ? Number(kv.channel) : null;
@@ -139,7 +204,8 @@ export class LinuxAccessPointProvider implements IAccessPointProvider {
     const issues: string[] = [];
     const warnings: string[] = [];
     if (!serviceActive) issues.push(`${n.apService} is ${serviceState || 'not active'}`);
-    if (!broadcasting) issues.push('hostapd is not broadcasting');
+    if (cac) issues.push(`DFS channel availability check in progress on channel ${kv.channel ?? iw.channel ?? '?'}`);
+    else if (!broadcasting) issues.push(hostapdUsable ? `hostapd state is ${kv.state}` : 'hostapd is not broadcasting');
     if (!ipAssigned) issues.push(`${this.interfaceName} does not have ${n.apAddress}/${n.apPrefixLength}`);
     if (!dhcpActive) issues.push(`${n.dhcpService} is ${dhcp.stdout.trim() || 'not active'}`);
     // The physical channel (iw) is authoritative. A stale hostapd/config channel is reported,
@@ -153,7 +219,7 @@ export class LinuxAccessPointProvider implements IAccessPointProvider {
     if (hostapd.exitCode !== 0 && broadcasting) warnings.push('hostapd_cli unavailable; broadcast verified with iw');
     const healthy = issues.length === 0;
     const guardRecovering = /^STATE=recovering$/m.test(guardState);
-    const state = guardRecovering || (serviceState === 'activating' && !healthy) ? 'recovering' : !healthy ? 'unhealthy' : drift ? 'degraded' : 'healthy';
+    const state = guardRecovering || cac || (serviceState === 'activating' && !healthy) ? 'recovering' : !healthy ? 'unhealthy' : drift ? 'degraded' : 'healthy';
     return {
       state,
       healthy,
@@ -221,11 +287,13 @@ export class LinuxAccessPointProvider implements IAccessPointProvider {
   }
 
   async restore(backup: ApBackup): Promise<void> {
+    this.reads.invalidate();
     if (!this.config.linux.allowSystemChanges) throw Errors.systemChangesDisabled();
     await this.runner.helper('ap-restore', [backup.id], { timeoutMs: 60_000 });
   }
 
   async applyConfig(next: ApConfig, changedFields: string[]): Promise<void> {
+    this.reads.invalidate();
     this.assertWritable();
     if (changedFields.some((f) => ['ipAddress', 'subnetMask', 'dhcpStart', 'dhcpEnd'].includes(f))) {
       throw Errors.notSupported('Changing the local network addressing requires a manual Netplan/dnsmasq change.');
@@ -243,11 +311,17 @@ export class LinuxAccessPointProvider implements IAccessPointProvider {
    * restarts the AP and waits until it is healthy on the requested channel.
    */
   async setChannel(channel: number, band: ApBand, options: SetChannelOptions): Promise<void> {
+    this.reads.invalidate();
     if (!this.config.linux.allowSystemChanges) throw Errors.systemChangesDisabled();
     const ttl = options.override ? String(options.ttlSeconds ?? 600) : '0';
     // The helper skips the restart when the radio is already healthy on this channel, and
     // optionally tries hostapd CSA (AP_CHANNEL_SWITCH=csa) before falling back to a restart.
-    await this.runner.helper('ap-set-channel', [String(channel), band === '5GHz' ? 'a' : 'g', ttl], { timeoutMs: this.config.network.budgets.apSwitchMs + 15_000 });
+    // DFS: the helper waits for the full CAC (from iw) until hostapd reports AP-ENABLED.
+    await this.runner.helper('ap-set-channel', [String(channel), band === '5GHz' ? 'a' : 'g', ttl], {
+      timeoutMs: this.config.network.budgets.apSwitchMs + (options.cacMs ?? 0) + 30_000,
+    });
+    this.radioCache = null; // DFS state of the channel changed (usable → available / unavailable)
+    this.reads.invalidate();
   }
 
   async clearChannelOverride(): Promise<void> {
@@ -256,9 +330,11 @@ export class LinuxAccessPointProvider implements IAccessPointProvider {
 
   /** Restore local access. Always permitted by the helper, even with system changes disabled. */
   async ensureUp(): Promise<void> {
+    this.reads.invalidate();
     const health = await this.getHealth();
     if (health.healthy) return;
     this.logger.warn('Local AP unhealthy, running recovery', { issues: health.issues });
-    await this.runner.helper('ap-recover', [], { timeoutMs: 120_000 });
+    await this.runner.helper('ap-recover', [], { timeoutMs: 240_000 });
+    this.reads.invalidate();
   }
 }

@@ -1,10 +1,10 @@
-import type { InternetStatusDto } from '@shared/types';
 import { channelToFrequency } from '@shared/network';
 import { deriveWpaPsk } from '../../utils/crypto';
 import { nowIso } from '../../utils/time';
 import type {
   CommitOptions,
   ConnectPhase,
+  InternetProbeOutcome,
   ConnectTimings,
   IWifiProvider,
   ProviderConnectOutcome,
@@ -353,14 +353,32 @@ export class MockWifiProvider implements IWifiProvider {
     this.env.writeWpaDisk(this.env.wpaLive);
   }
 
-  async probeInternet(link: WifiLinkInfo): Promise<InternetStatusDto> {
+  async probeInternet(link: WifiLinkInfo): Promise<InternetProbeOutcome> {
     await this.env.delay(700);
-    const net = this.env.networks.find((n) => n.ssid === link.ssid);
-    const available = link.state === 'connected' && !!net && net.behavior === 'normal';
-    return {
-      status: link.state !== 'connected' ? 'unknown' : available ? 'available' : 'unavailable',
-      checkedAt: nowIso(),
-      latencyMs: available ? 14 + Math.round(Math.random() * 30) : null,
-    };
+    const base = { latencyMs: null, clockSkewSuspected: false, limitedHint: false, probes: [] as InternetProbeOutcome['probes'] };
+    if (link.state !== 'connected' || !link.ipAddress) return { ...base, status: 'not_ready', detail: 'no IPv4 address on wlan0 yet' };
+    // Re-read: the network may have changed while this probe was "in flight".
+    const st = this.env.station;
+    const net = st.network;
+    if (!net || st.ipAddress !== link.ipAddress) return { ...base, status: 'not_ready', detail: 'link changed during the probe' };
+    const sinceLease = st.addressAcquiredMono === null ? Infinity : this.env.clock.monoNow() - st.addressAcquiredMono;
+    if (net.internetDelayMs && sinceLease < net.internetDelayMs / this.env.speed) {
+      return { ...base, status: 'not_ready', detail: 'default route via wlan0 not installed yet' };
+    }
+    if (this.env.faults.internetDown || net.behavior !== 'normal') {
+      const dnsOk = net.behavior === 'no_internet';
+      return {
+        ...base,
+        status: 'unavailable',
+        detail: dnsOk ? 'DNS answers but no Internet host is reachable' : 'no probe succeeded',
+        limitedHint: dnsOk,
+        probes: [
+          { name: 'tcp:1.1.1.1:443', ok: false, latencyMs: null, error: 'ETIMEDOUT' },
+          { name: 'dns:connectivity-check.ubuntu.com', ok: dnsOk, latencyMs: dnsOk ? 8 : null, error: dnsOk ? null : 'ETIMEOUT' },
+        ],
+      };
+    }
+    const latency = 14 + Math.round(Math.random() * 30);
+    return { ...base, status: 'available', latencyMs: latency, detail: null, probes: [{ name: 'tcp:1.1.1.1:443', ok: true, latencyMs: latency, error: null }] };
   }
 }

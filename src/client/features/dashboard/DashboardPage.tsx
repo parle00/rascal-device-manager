@@ -5,7 +5,9 @@ import type { DashboardSummaryDto, ServiceStatusDto } from '@shared/types';
 import { useDashboard } from '@/hooks/queries';
 import { errorMessage } from '@/lib/api';
 import { formatBytes, formatDuration, formatPercent, formatRelative } from '@/lib/format';
-import { SERVICE_TONE } from '@/lib/labels';
+import { SERVICE_TONE, internetLabel } from '@/lib/labels';
+import type { TimeStatusDto } from '@shared/types';
+import { AlertTriangle, Clock } from 'lucide-react';
 import { Badge, Card, CardBody, CardHeader, ErrorState, KeyValue, Meter, PageHeader, SignalIcon, Skeleton, Sparkline, StatusDot } from '@/components/ui';
 
 const HISTORY = 40;
@@ -70,8 +72,8 @@ function ResourceCards({ data }: { data: DashboardSummaryDto }) {
 function ConnectivityCards({ data }: { data: DashboardSummaryDto }) {
   const { wifi, accessPoint: ap } = data;
   const connected = wifi.state === 'connected';
-  const internet = wifi.internet.status;
-  const internetTone = internet === 'available' ? 'success' : internet === 'checking' ? 'accent' : connected ? 'warning' : 'neutral';
+  const internet = wifi.internet;
+  const il = internetLabel(internet.status, connected);
 
   return (
     <div className="grid gap-3 sm:gap-4 lg:grid-cols-3">
@@ -109,17 +111,20 @@ function ConnectivityCards({ data }: { data: DashboardSummaryDto }) {
           title="Internet"
           description="Checked through the external Wi-Fi"
           actions={
-            <Badge tone={internetTone} dot>
-              {internet === 'available' ? 'Available' : internet === 'checking' ? 'Checking' : connected ? 'No Internet' : 'Offline'}
+            <Badge tone={il.tone} dot>
+              {il.badge}
             </Badge>
           }
         />
         <CardBody>
           <KeyValue
             items={[
-              { label: 'Status', value: internet === 'available' ? 'Reachable' : connected ? 'Connected without Internet' : 'No external connection' },
-              { label: 'Latency', value: wifi.internet.latencyMs !== null ? `${wifi.internet.latencyMs} ms` : null },
-              { label: 'Last check', value: formatRelative(wifi.internet.checkedAt) },
+              { label: 'Status', value: <span title={internet.detail ?? undefined}>{il.text}</span> },
+              { label: 'Latency', value: internet.latencyMs !== null ? `${internet.latencyMs} ms` : null },
+              { label: 'Last check', value: internet.checkedAt ? formatRelative(internet.checkedAt) : connected ? 'in progress…' : null },
+              ...(connected && internet.status !== 'available' && internet.nextCheckInSeconds !== null && internet.nextCheckInSeconds !== undefined
+                ? [{ label: 'Next check', value: `in ${internet.nextCheckInSeconds} s` }]
+                : []),
             ]}
           />
         </CardBody>
@@ -155,6 +160,38 @@ function ConnectivityCards({ data }: { data: DashboardSummaryDto }) {
         </CardBody>
       </Card>
     </div>
+  );
+}
+
+/** System time without RTC: never presents an unsynchronised clock as if it were correct. */
+export function TimeCard({ time }: { time: TimeStatusDto }) {
+  const ntpTone = time.ntpService === 'active' ? 'success' : time.ntpService === 'not-installed' ? 'danger' : 'warning';
+  return (
+    <Card>
+      <CardHeader
+        icon={<Clock className="h-4 w-4" />}
+        title="System time"
+        actions={<Badge tone={time.synchronized ? 'success' : 'warning'} dot>{time.synchronized ? 'Synchronized' : time.syncing ? 'Synchronizing…' : 'Not synchronized'}</Badge>}
+      />
+      <CardBody className="space-y-3">
+        {!time.synchronized && (
+          <p className="flex items-start gap-2 rounded-lg border border-warning/30 bg-warning/5 p-2.5 text-xs text-muted">
+            <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-warning" />
+            {time.message ?? 'The clock is not synchronised yet.'}
+          </p>
+        )}
+        <KeyValue
+          items={[
+            { label: 'System time', value: time.synchronized ? new Date(time.systemTime).toLocaleString() : <span className="text-warning">Unknown until synchronised</span> },
+            { label: 'Time zone', value: time.timezone },
+            { label: 'NTP service', value: <Badge tone={ntpTone}>{time.ntpService}</Badge> },
+            { label: 'Clock synchronized', value: time.synchronized ? 'Yes' : 'No' },
+            { label: 'Last successful sync', value: time.lastSuccessfulSync && time.synchronized ? new Date(time.lastSuccessfulSync).toLocaleString() : time.lastSuccessfulSync ? 'Earlier this boot' : 'Not yet' },
+            ...(time.chrony.installed ? [{ label: 'Chrony', value: `stratum ${time.chrony.stratum ?? '—'} · ${time.chrony.sources ?? 0} sources` }] : []),
+          ]}
+        />
+      </CardBody>
+    </Card>
   );
 }
 
@@ -244,6 +281,10 @@ export function DashboardPage() {
       <div className="space-y-4">
         <ResourceCards data={data} />
         <ConnectivityCards data={data} />
+
+        <div className="grid gap-3 sm:gap-4 lg:grid-cols-3">
+          <TimeCard time={data.time} />
+        </div>
 
         <div className="grid gap-3 sm:gap-4 lg:grid-cols-5">
           <Card className="lg:col-span-3">

@@ -27,7 +27,19 @@ export class CommandError extends Error {
 }
 
 /** Read-only binaries the Linux providers may call directly (no privileges needed). */
-export const READ_ONLY_BINARIES = ['/usr/sbin/iw', '/usr/bin/ip', '/usr/sbin/ip', '/usr/bin/systemctl', '/usr/bin/journalctl', '/usr/bin/resolvectl'] as const;
+export const READ_ONLY_BINARIES = [
+  '/usr/sbin/iw',
+  '/usr/bin/ip',
+  '/usr/sbin/ip',
+  '/usr/bin/systemctl',
+  '/usr/bin/journalctl',
+  '/usr/bin/resolvectl',
+  '/usr/bin/timedatectl',
+  '/usr/bin/chronyc',
+  // Status reads through the control sockets (group netdev) — avoids a sudo/PAM round trip per poll.
+  '/usr/sbin/wpa_cli',
+  '/usr/sbin/hostapd_cli',
+] as const;
 
 /** Privileged helper subcommands. Must match the allowlist inside deploy/helper/rascal-helper. */
 export const HELPER_SUBCOMMANDS = [
@@ -61,6 +73,7 @@ export const HELPER_SUBCOMMANDS = [
   'txn-end',
   'txn-status',
   'txn-rollback',
+  'time-sync',
   'service-restart',
   'system-reboot',
   'system-poweroff',

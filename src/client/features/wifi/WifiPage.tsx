@@ -14,6 +14,8 @@ import { formatRelative } from '@/lib/format';
 import { CONNECT_STAGE, IMPACT_INFO, SECURITY_LABEL } from '@/lib/labels';
 import { Alert, Badge, Button, Card, CardBody, CardHeader, ConfirmDialog, EmptyState, ErrorState, KeyValue, PageHeader, Select, SignalIcon, SkeletonRows, Spinner, useToast } from '@/components/ui';
 import { ConnectDialog, HiddenNetworkDialog } from './ConnectDialogs';
+import { UnsupportedNetworkDialog } from './UnsupportedNetworkDialog';
+import { internetLabel } from '@/lib/labels';
 
 type SortKey = 'signal' | 'name';
 
@@ -121,10 +123,11 @@ function CurrentConnection({ status }: { status: WifiStatusDto }) {
             <div className="flex flex-wrap items-center gap-2">
               <p className="truncate text-sm font-semibold">{status.ssid}</p>
               <Badge tone="success" dot>Connected</Badge>
-              <Badge tone={internet === 'available' ? 'success' : internet === 'checking' ? 'accent' : 'warning'}>
+              <Badge tone={internetLabel(internet, true).tone} title={status.internet.detail ?? undefined}>
                 <Globe className="h-3 w-3" />
-                {internet === 'available' ? 'Internet' : internet === 'checking' ? 'Checking…' : 'No Internet'}
+                {internet === 'available' ? 'Internet' : internetLabel(internet, true).badge}
               </Badge>
+              {status.internet.clockSkewSuspected && <Badge tone="warning" title="HTTPS certificate check failed because the device clock is not synchronised">Clock not synced</Badge>}
             </div>
             <p className="mt-0.5 text-xs text-muted">
               <span className="mono">{status.ipAddress}</span> · {status.band} · ch {status.channel} · {status.signalDbm} dBm
@@ -187,13 +190,14 @@ function CurrentConnection({ status }: { status: WifiStatusDto }) {
 
 function NetworkRow({ n, onSelect }: { n: WifiNetworkDto; onSelect: (n: WifiNetworkDto) => void }) {
   const impact = IMPACT_INFO[n.apChannelImpact];
-  const disabled = !n.supported || n.connected;
+  // Unsupported networks stay clickable: the user gets the technical reason and alternatives.
+  const disabled = n.connected;
   return (
     <li>
       <button
         onClick={() => onSelect(n)}
         disabled={disabled}
-        className={cn('flex w-full items-center gap-3 px-4 py-3 text-left transition-colors sm:px-5', disabled ? 'cursor-default' : 'hover:bg-surface-2/60', !n.supported && 'opacity-60')}
+        className={cn('flex w-full items-center gap-3 px-4 py-3 text-left transition-colors sm:px-5', disabled ? 'cursor-default' : 'hover:bg-surface-2/60', !n.supported && 'opacity-70')}
       >
         <SignalIcon level={n.signalLevel} muted={!n.supported} className="shrink-0" />
         <div className="min-w-0 flex-1">
@@ -201,8 +205,14 @@ function NetworkRow({ n, onSelect }: { n: WifiNetworkDto; onSelect: (n: WifiNetw
             <span className={cn('truncate text-sm', n.hidden ? 'italic text-muted' : 'font-medium')}>{n.hidden ? 'Hidden network' : n.ssid}</span>
             {n.connected && <Badge tone="success" dot>Connected</Badge>}
             {n.saved && !n.connected && <Badge tone="accent">Saved</Badge>}
-            {!n.supported && <Badge tone="danger">{n.security === 'wpa2-enterprise' || n.security === 'wep' ? 'Unsupported security' : 'Unsupported channel'}</Badge>}
+            {!n.supported && <Badge tone="danger" title={n.unsupportedReason ?? undefined}>{n.security === 'wpa2-enterprise' || n.security === 'wep' ? 'Unsupported security' : 'Not supported here'}</Badge>}
             {n.supported && impact && !n.connected && <Badge tone="warning" title={impact.description}>{impact.label}</Badge>}
+            {n.supported && n.dfs && !n.connected && (
+              <Badge tone="info" title="DFS (radar) channel: the access point listens for radar before it may transmit.">
+                DFS{n.dfs.cacSeconds > 0 ? ` · ~${n.dfs.cacSeconds} s radar check` : ''}
+              </Badge>
+            )}
+            {!n.supported && n.alternatives.length > 0 && <Badge tone="accent">Alternative available</Badge>}
           </div>
           <p className="mt-0.5 truncate text-xs text-subtle">
             <span className="mono">{n.bssid}</span> · {n.band} · ch {n.channel} · {n.frequencyMhz} MHz · {n.signalDbm} dBm
@@ -230,6 +240,8 @@ function MockScenarios() {
     ['FarAway-AP', 'faraway123', 'Network Unavailable (may disappear from scans)'],
     ['Neighbor-Network', 'unknown', 'Incorrect Password'],
     ['Slow-Auth-AP', 'slow-auth-1', 'Handshake takes 43 s, DHCP 20 s → succeeds within the stage budgets'],
+    ['TURKSAT-KABLONET-5G-hRQy', 'kablonet-5g', 'DFS channel 100: AP waits ~60 s radar check (CAC), then connects'],
+    ['TURKSAT-KABLONET-2.4G-hRQy', 'kablonet-24', 'Internet only reachable ~7 s after DHCP → "Checking…" then Available'],
     ['Rollback-Fail-Test', 'anything', 'Incorrect Password + rollback cannot be verified → network guard finishes later'],
     ['Rascal-Hidden', 'hidden-pass', 'Hidden network (use “Hidden network”)'],
     ['Radar-Zone-5G / Corporate-WLAN', '—', 'Unsupported (DFS channel / Enterprise)'],
@@ -295,8 +307,10 @@ export function WifiPage() {
   const busy = tracker.busy || !!status.data?.networkGuard.pending;
   const onScan = () => scan.mutate(undefined, { onError: (e) => toast.error('Scan failed', errorMessage(e)) });
 
+  const [unsupported, setUnsupported] = useState<WifiNetworkDto | null>(null);
   const onSelect = (n: WifiNetworkDto) => {
-    if (n.hidden) setHiddenOpen(true);
+    if (!n.supported) setUnsupported(n);
+    else if (n.hidden) setHiddenOpen(true);
     else setSelected(n);
   };
 
@@ -368,6 +382,15 @@ export function WifiPage() {
       </div>
 
       <ConnectDialog network={selected} onClose={() => setSelected(null)} />
+      <UnsupportedNetworkDialog
+        network={unsupported}
+        all={networks.data?.networks ?? []}
+        onClose={() => setUnsupported(null)}
+        onPick={(alt) => {
+          setUnsupported(null);
+          setSelected(alt);
+        }}
+      />
       <HiddenNetworkDialog open={hiddenOpen} onClose={() => setHiddenOpen(false)} />
     </>
   );

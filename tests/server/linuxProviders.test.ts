@@ -55,7 +55,20 @@ class FakeDevice implements ICommandRunner {
     return Promise.resolve(this.handle(sub, [...args], options.input ?? ''));
   }
 
+  /** Whether the service user may talk to the wpa_supplicant control socket directly. */
+  directSocket = true;
+  directCalls = 0;
+
   run(binary: string, args: readonly string[]): Promise<CommandResult> {
+    if (binary === '/usr/sbin/wpa_cli') {
+      if (!this.directSocket) return Promise.resolve({ stdout: "Failed to connect to non-global ctrl_ifname: wlan0  error: Permission denied\n", stderr: '', exitCode: 255 });
+      this.directCalls++;
+      const i = args.indexOf('-i');
+      const [cmd, ...rest] = args.slice(i + 2);
+      const sub = cmd === 'status' ? 'wifi-status' : cmd === 'list_networks' ? 'wifi-list-networks' : cmd === 'scan_results' ? 'wifi-scan-results' : cmd === 'get_network' ? 'wifi-get-network' : null;
+      if (!sub) return Promise.resolve({ stdout: 'UNKNOWN COMMAND\n', stderr: '', exitCode: 1 });
+      return Promise.resolve(this.handle(sub as HelperSubcommand, rest, ''));
+    }
     const cmd = [binary, ...args].join(' ');
     if (cmd.includes('ip -j addr show dev wlan0')) {
       return Promise.resolve(ok(JSON.stringify([{ address: 'dc:a6:32:00:00:01', addr_info: this.ip ? [{ family: 'inet', local: this.ip, prefixlen: 24 }] : [] }])));
@@ -374,5 +387,70 @@ describe('LinuxAccessPointProvider health', () => {
     expect(h.issues.join(' ')).toMatch(/192\.168\.1\.1\/24/);
     expect(h.issues.join(' ')).toMatch(/rascal-dhcp\.service is failed/);
     expect((await ap.getStatus()).state).toBe('degraded');
+  });
+});
+
+describe('1.1.2 read path: direct status reads, coalescing, DFS-aware health', () => {
+  it('falls back to the helper when the wpa_supplicant control socket is not accessible', async () => {
+    const homePsk = await deriveWpaPsk('home-password', 'Home');
+    const dev = new FakeDevice();
+    dev.air = [{ ssid: 'Home', bssid: 'aa:00:00:00:00:01', freq: 2437, psk: homePsk, dhcp: true }];
+    dev.networks = [{ id: 0, ssid: 'Home', keyMgmt: 'WPA-PSK', secret: homePsk, priority: 5, disabled: false, tempDisabled: false }];
+    dev.file = structuredClone(dev.networks);
+    dev.current = 0;
+    dev.state = 'COMPLETED';
+    dev.ip = '10.0.0.5';
+    dev.directSocket = false;
+    const wifi = new LinuxWifiProvider(dev, config, logger, { pollMs: 1, scanWaitMs: 1 });
+    const link = await wifi.getLink();
+    expect(link).toMatchObject({ state: 'connected', ssid: 'Home' });
+    expect(dev.calls.some((c) => c === 'wifi-status')).toBe(true);
+
+    dev.directSocket = true;
+    const direct = new LinuxWifiProvider(dev, config, logger, { pollMs: 1, scanWaitMs: 1 });
+    dev.calls.length = 0;
+    await Promise.all([direct.getLink(), direct.getLink(), direct.getLink()]);
+    expect(dev.calls.filter((c) => c === 'wifi-status')).toHaveLength(0); // no sudo for status polls
+    expect(dev.directCalls).toBe(1); // three concurrent polls → one wpa_cli call
+  });
+
+  it('coalesces concurrent AP status/health reads into one hostapd_cli call', async () => {
+    let hostapdCalls = 0;
+    const out: Record<string, CommandResult> = {
+      '/usr/bin/systemctl is-active rascal-ap.service': ok('active'),
+      '/usr/bin/systemctl is-active rascal-dhcp.service': ok('active'),
+      '/usr/sbin/iw dev ap0 info': ok('Interface ap0\n\ttype AP\n\tchannel 6 (2437 MHz)'),
+      '/usr/bin/ip -j addr show dev ap0': ok(JSON.stringify([{ addr_info: [{ family: 'inet', local: '192.168.1.1', prefixlen: 24 }] }])),
+    };
+    const runner: ICommandRunner = {
+      run: (bin, args) => {
+        if (bin === '/usr/sbin/hostapd_cli') {
+          hostapdCalls++;
+          return new Promise((r) => setTimeout(() => r(ok('state=ENABLED\nchannel=6\nfreq=2437')), 10));
+        }
+        return Promise.resolve(out[[bin, ...args].join(' ')] ?? ok(''));
+      },
+      helper: () => Promise.resolve(ok('')),
+    };
+    const ap = new LinuxAccessPointProvider(runner, config, logger);
+    await Promise.all([ap.getHealth(), ap.getStatus(), ap.getHealth()]);
+    expect(hostapdCalls).toBe(1);
+  });
+
+  it('does not count a running DFS channel availability check as broadcasting', async () => {
+    const runner: ICommandRunner = {
+      run: (bin, args) => {
+        const key = [bin, ...args].join(' ');
+        if (bin === '/usr/sbin/hostapd_cli') return Promise.resolve(ok('state=DFS\nchannel=100\nfreq=5500'));
+        if (key.includes('is-active')) return Promise.resolve(ok('active'));
+        if (key === '/usr/sbin/iw dev ap0 info') return Promise.resolve(ok('Interface ap0\n\ttype AP\n\tchannel 100 (5500 MHz)')); // iw alone would look "up"
+        if (key === '/usr/bin/ip -j addr show dev ap0') return Promise.resolve(ok(JSON.stringify([{ addr_info: [{ family: 'inet', local: '192.168.1.1', prefixlen: 24 }] }])));
+        return Promise.resolve(ok(''));
+      },
+      helper: () => Promise.resolve(ok('')),
+    };
+    const h = await new LinuxAccessPointProvider(runner, config, logger).getHealth();
+    expect(h).toMatchObject({ broadcasting: false, healthy: false, state: 'recovering' });
+    expect(h.issues.join()).toMatch(/channel availability check in progress on channel 100/);
   });
 });

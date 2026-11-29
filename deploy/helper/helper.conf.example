@@ -42,3 +42,13 @@ DRIFT_DEBOUNCE_SECONDS=60
 RECOVERY_MIN_INTERVAL=120
 RECOVERY_BACKOFF=600
 RECOVERY_MAX_QUICK=3
+
+# --- 1.1.2 ---
+# DFS (radar) channels for the AP: auto = only when the driver offloads radar detection
+# (DFS_OFFLOAD), the channel is not disabled/unavailable and country_code is set; false = never.
+# Regulatory and radar protections are never bypassed; the AP waits for the full CAC.
+ALLOW_DFS=auto
+DFS_MAX_CAC_SECONDS=120
+# chrony nudges (seconds since boot): minimum gap between bursts and between chrony restarts.
+TIME_BURST_MIN_INTERVAL=60
+TIME_RESTART_MIN_INTERVAL=1800

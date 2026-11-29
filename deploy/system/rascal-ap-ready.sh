@@ -11,9 +11,14 @@ source /usr/local/lib/rascal-device-manager/rascal-common.sh
 RASCAL_TAG=rascal-ap-ready
 rascal_load_conf
 
-for (( i = 0; i < 30; i++ )); do
-  if hostapd_cli -i "$AP_IF" status 2>/dev/null | grep -q '^state=ENABLED'; then break; fi
-  if iw dev "$AP_IF" info 2>/dev/null | grep -q 'type AP' && [[ -n "$(rascal_iw_channel "$AP_IF")" ]]; then break; fi
+# DFS: hostapd reports state=DFS during the Channel Availability Check (typically 60 s) and only
+# then AP-ENABLED. Wait for the CAC time read from iw plus a margin. rascal-ap.service needs a
+# TimeoutStartSec longer than this (see deploy/system/rascal-ap.service.d-dfs-timeout.conf.example).
+wait_s="$(rascal_ap_start_wait)"
+for (( i = 0; i < wait_s + 10; i++ )); do
+  st="$(hostapd_cli -i "$AP_IF" status 2>/dev/null | awk -F= '$1 == "state" { print $2; exit }' || true)"
+  [[ "$st" == "ENABLED" ]] && break
+  if [[ -z "$st" ]] && iw dev "$AP_IF" info 2>/dev/null | grep -q 'type AP' && [[ -n "$(rascal_iw_channel "$AP_IF")" ]]; then break; fi
   sleep 1
 done
 

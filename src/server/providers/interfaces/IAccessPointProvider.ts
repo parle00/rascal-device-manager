@@ -1,4 +1,4 @@
-import type { AccessPointState, ApBand, ApCapabilitiesDto, ApHealthDto, ConnectedClientDto } from '@shared/types';
+import type { AccessPointState, ApBand, ApCapabilitiesDto, ApHealthDto, ConnectedClientDto, RadioCapabilitiesDto } from '@shared/types';
 import type { ApConfig } from '../../models';
 
 export interface ApRuntimeStatus {
@@ -24,6 +24,8 @@ export interface SetChannelOptions {
    */
   override: boolean;
   ttlSeconds?: number;
+  /** Expected DFS Channel Availability Check; the AP is only ready after it (AP-ENABLED). */
+  cacMs?: number;
 }
 
 export interface IAccessPointProvider {
@@ -37,6 +39,8 @@ export interface IAccessPointProvider {
   getStatus(): Promise<ApRuntimeStatus>;
   /** Broadcast + AP address + DHCP + real channel, checked together. */
   getHealth(): Promise<ApHealthDto>;
+  /** Hardware/regulatory channel capabilities (iw phy + iw reg). Cached unless `fresh`. */
+  getRadioCapabilities(fresh?: boolean): Promise<RadioCapabilitiesDto>;
   getClients(): Promise<ConnectedClientDto[]>;
 
   backup(): Promise<ApBackup>;

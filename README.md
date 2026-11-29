@@ -13,9 +13,12 @@ Cihaz kendi Wi-Fi ağını (`Rascal-Device`) yayınlar. Kullanıcı bu ağa bağ
 ## Özellikler
 
 - **Wi-Fi yönetimi:** tarama, arama, sinyale/isme göre sıralama, SSID/BSSID/sinyal/kanal/bant/güvenlik bilgisi, şifreli ve gizli ağlara bağlanma, bağlantıyı kesme, bağlantı detayları, adım adım bağlantı ilerlemesi (Connecting → Authenticating → Obtaining IP Address → Internet Available / Connected Without Internet / Incorrect Password / Network Unavailable / Connection Failed).
-- **Tek radyo farkındalığı:** AP + STA aynı kanalı paylaştığı için her ağda "kanal değişimi / bant değişimi / desteklenmiyor" uyarısı. Kanal değişiminde sıra: yedekle → wlan0'ı kontrollü kes → AP'yi taşı → AP/IP/DHCP doğrula → bağlan → SSID/BSSID/yeni DHCP adresi/gerçek kanal doğrula → İnternet → kalıcı kaydet.
+- **Tek radyo farkındalığı:** AP + STA aynı kanalı paylaştığı için her ağda "kanal değişimi / bant değişimi / desteklenmiyor" uyarısı. Desteklenmeyen ağlarda teknik neden ve aynı modemin desteklenen alternatif bandı (ör. 2.4 GHz SSID'si) gösterilir. Kanal değişiminde sıra: yedekle → wlan0'ı kontrollü kes → AP'yi taşı → AP/IP/DHCP doğrula → bağlan → SSID/BSSID/yeni DHCP adresi/gerçek kanal doğrula → İnternet → kalıcı kaydet.
 - **Doğrulanmış rollback:** başarısız bağlantıda önceki ağ yapılandırması (öncelikler, etkin/pasif durumları dahil) ve AP kanalı geri yüklenir; AP IP, DHCP ve önceki bağlantı doğrulanır. Doğrulanamayan rollback asla başarılı raporlanmaz.
 - **Bağımsız ağ koruyucusu:** root systemd timer'ı (`rascal-network-guard`) panel çökse bile yarım kalan ağ işlemini geri alır ve yerel AP'yi ayakta tutar. Sağlık durumları: healthy / degraded / recovering / unhealthy. hostapd'nin eski kanal göstermesi AP'yi yeniden başlatmaz; fiziksel kanal (`iw`) esas alınır.
+- **Dinamik DFS / 5 GHz kontrolü (1.1.2):** `iw phy`/`iw reg` ile kanal bayrakları (disabled, No-IR, radar, DFS durumu), CAC süresi ve `DFS_OFFLOAD` okunur; AP ve STA ayrı değerlendirilir. Radar kanalında AP yalnızca donanım izin veriyorsa ve CAC sonrası `AP-ENABLED` olduğunda yayında sayılır; `ieee80211h=1` otomatik eklenir, bütçeler CAC'ı içerir, radar algılanırsa güvenli rollback. Regülasyon ve radar korumaları asla devre dışı bırakılmaz. İkinci radyo için `WIFI_RADIO_MODE=dual` altyapısı.
+- **Güvenilir İnternet durumu (1.1.2):** IP + default route hazır olmadan "Checking…"; 2/5/10 sn ve sonra 30 sn'de bir tekrar; ağ değişince bayat sonuçlar atılır; yalnızca wlan0 üzerinden TCP/DNS/HTTPS probe'ları; saat kaynaklı TLS hataları ayrıca sınıflanır (doğrulama açık); captive portal ancak art arda probe'larla. İnternet yokluğu asla rollback'e neden olmaz.
+- **Otomatik saat senkronizasyonu (1.1.2):** İnternet gelince chrony `online/refresh/burst` (hız sınırlı; restart yalnızca gerekirse). NTS kaynaklarına dokunulmaz. Dashboard'da System Time, Time Zone, NTP Status, Clock Synchronized, Last Successful Sync.
 - **Aşama bazlı süre bütçeleri:** AP kanal değişimi, association, kimlik doğrulama, DHCP, İnternet kontrolü ve rollback için ayrı, ayarlanabilir süreler + tüm işlem için üst sınır. Aşama süreleri şifresiz loglanır.
 - **RTC'siz saat güvenliği:** tüm süre ve deadline hesapları monotonic saat (+ boot ID) ile yapılır; NTP sıçramaları zaman aşımlarını, guard'ı, oturumları ve giriş kilidini bozmaz.
 - **Kopmaya dayanıklı arayüz:** AP kanal değiştirip telefon ağdan düşse, sayfa yenilense veya 409 alınsa bile devam eden işlem takip edilir; sonsuz spinner yoktur.
@@ -58,10 +61,15 @@ Wi-Fi ekranının altındaki "Mock Mode test scenarios" panelinde de listelenir.
 | FarAway-AP | `faraway123` | Network Unavailable (taramalarda kaybolup görünebilir) |
 | Neighbor-Network | bilinmiyor | Incorrect Password |
 | Rascal-Hidden (gizli) | `hidden-pass` | "Hidden network" ile bağlanılır |
-| Radar-Zone-5G / Corporate-WLAN | — | Desteklenmiyor (DFS kanalı / Enterprise) |
+| TURKSAT-KABLONET-5G-hRQy | `kablonet-5g` | Kanal 100 (DFS): AP bant değiştirir, CAC (simülasyonda 60 sn × `MOCK_SPEED`) sonrası bağlanır |
+| TURKSAT-KABLONET-2.4G-hRQy | `kablonet-24` | Aynı modemin 2.4 GHz bandı; İnternet 7 sn gecikmeli → önce "Checking…", sonra "Internet available" |
+| Radar-Zone-5G | — | Kanal 124: hava radarı CAC'ı (600 sn) sınırı aşar → AP için desteklenmiyor, gerekçe gösterilir |
+| Corporate-WLAN | — | Desteklenmiyor (Enterprise) |
 | Slow-Auth-AP | `slow-auth-1` | El sıkışma 43 sn, DHCP 20 sn → bağımsız bütçelerle başarılı (gerçek cihaz senaryosu) |
 | Rollback-Fail-Test | herhangi | Incorrect Password + rollback doğrulanamaz (ROLLBACK_FAILED); bağımsız guard sonra tamamlar |
 | Herhangi bir ağ | `wrongpassword` | Her zaman Incorrect Password |
+
+`MOCK_RADIO_PROFILE=no-dfs` ile DFS offload'u olmayan bir radyo simüle edilir (kanal 100 desteklenmez, alternatif önerilir).
 
 Diğer simülasyonlar: AP değişikliği onaylanmazsa geri alınır; yeniden başlatma/kapatma yalnızca loglanır (bilgisayarınız etkilenmez); sistem metrikleri ve servisler gerçekçi şekilde değişir.
 
@@ -84,7 +92,7 @@ Diğer simülasyonlar: AP değişikliği onaylanmazsa geri alınır; yeniden ba�
 npm test
 ```
 
-12 test dosyası, 138 test. Hiçbiri süreç başlatmaz veya cihaza erişmez:
+14 test dosyası, 170 test. Hiçbiri süreç başlatmaz veya cihaza erişmez:
 
 - `auth.test.ts` — giriş/çıkış, cookie bayrakları, CSRF, cross-origin reddi, rate limit, parola değiştirme ve oturum iptali, boşta kalma süresi, production'da zorunlu parola değişimi ve rastgele ilk şifre
 - `wifi.test.ts` — tarama, başarılı bağlantı ve AP kanal takibi, yanlış şifre + rollback, İnternet'siz bağlantı, ağ bulunamadı, DHCP hatası, gizli ağ, desteklenmeyen ağlar, işlem kilidi, şifrelerin yanıtlarda bulunmaması, kayıtlı ağ öncelik/otomatik bağlanma/unutma, açılışta otomatik bağlanma
@@ -93,7 +101,9 @@ npm test
 - `connectFlow.test.ts` — kanal değiştirme sırası, normal açılış vs. açık kanal isteği, yanlış şifrede eski kayıtlı ağın korunması, öncelik/etkin durumlarının korunması, DHCP hatası, AP sağlıksızken iptal, rollback başarısızlığı + bağımsız guard, çökme sonrası kurtarma, eş zamanlılık, loglarda şifre olmaması, eski (stale) IP reddi
 - `linuxProviders.test.ts` — `LinuxWifiProvider`/`LinuxAccessPointProvider` simüle edilmiş wpa_supplicant/hostapd ile: kimlik doğrulamadan önce kayıt silinmemesi, commit sırası, backup'tan geri yükleme, flush başarısızken eski IP'nin reddedilmesi, `iw` gerçek kanalı, IP/DHCP eksikken "degraded"
 - `v111.test.ts` — 43 sn el sıkışma sonrası başarılı DHCP, DHCP/kimlik doğrulama bütçeleri, toplam üst sınır, aynı kanalda AP restart yapılmaması, NTP ileri/geri saat sıçramaları (guard, oturum, giriş kilidi, AP onay sayacı), reboot sonrası eski transaction ve oturumlar, hostapd/fiziksel kanal uyumsuzluğu + debounce'lu senkronizasyon, otomatik STA yeniden bağlanması, restart döngüsü engeli, guard–panel kilidi, doğrulanamayan rollback + manuel kurtarma, 409'da operation ID
-- `client/operationTracking.test.ts` — API bağlantısının geçici kesilmesi, sayfa yenilendiğinde işlem kurtarma, 409 sonrası mevcut işlemin takibi, takılma (stall) eşiği, saat farkına dayanıklı geri sayım
+- `radioPolicy.test.ts` — `iw phy`/`iw reg` ayrıştırma (BCM43455 örneği), AP/STA kanal kararı (disabled, No-IR, radar, DFS offload, `unavailable`, CAC sınırı), tek/çift radyo, aynı modem alternatifleri, saat kaynaklı TLS hatalarının sınıflanması
+- `v112.test.ts` — DFS kanalında CAC'lı bağlantı ve bütçeler, CAC sırasında radar + rollback, desteklenmeyen kanalda 422 + alternatifler, gecikmeli İnternet ve kesinti tespiti, tekrar takvimi, bayat probe'ların atılması, `checkedAt`, captive portal eşiği, İnternet yokken rollback olmaması, chrony senkronizasyonu (hız sınırı, restart koşulu), kilit/işlem tutarlılığı, istek birleştirme
+- `client/operationTracking.test.ts` — API bağlantısının geçici kesilmesi, sayfa yenilendiğinde işlem kurtarma, 409 sonrası mevcut işlemin takibi, takılma (stall) eşiği, saat farkına dayanıklı geri sayım, taze kilit durumuna göre Connect, 409 sonrası kilit sorgusu, eski localStorage kayıtlarının temizlenmesi, istek zaman aşımı (mobil veri)
 - `parsers.test.ts` — Linux araç çıktısı ayrıştırıcıları (wpa_cli, iw link/info, dnsmasq, hostapd, /proc, systemctl, journalctl, guard transaction)
 - `security.test.ts` — CommandRunner argüman güvenliği (süreç başlatmadan), scrypt, WPA PSK test vektörü, rate limiter, kanal etkisi kuralları
 - `client/*.test.ts` — paylaşılan ağ yardımcıları, bağlantı adımı hesaplama, form doğrulama, formatlama
@@ -141,10 +151,13 @@ Tüm yanıtlar `{ success, data }` veya `{ success: false, error: { code, messag
 | POST | `/api/access-point/config/confirm` | Bekleyen değişikliği onayla |
 | POST | `/api/access-point/config/revert` | Bekleyen değişikliği geri al |
 | GET | `/api/access-point/clients` | Bağlı cihazlar |
+| GET | `/api/access-point/radio[?fresh=true]` | Radyo yetenekleri: kanal bayrakları, DFS durumu/CAC, DFS offload, eş zamanlı kanal sayısı |
 | GET | `/api/system/info` | Cihaz bilgileri |
 | GET | `/api/system/resources` | CPU, sıcaklık, RAM, disk |
 | GET | `/api/system/services` | Servis durumları |
 | GET | `/api/system/logs?source=&level=&limit=` | Loglar |
+| GET | `/api/system/time` | Saat, saat dilimi, NTP/chrony durumu, son başarılı senkronizasyon |
+| POST | `/api/system/time/sync` | Güvenli chrony senkronizasyonu iste (hız sınırlı) |
 | POST | `/api/system/reboot` | `{ "confirm": true }` gerekli |
 | POST | `/api/system/shutdown` | `{ "confirm": true }` gerekli |
 | GET | `/api/operations[?active=true]` | Son / aktif işlemler |
@@ -160,7 +173,7 @@ Tüm yanıtlar `{ success, data }` veya `{ success: false, error: { code, messag
 npm ci
 npm test
 npm run build
-npm run package        # → release/rascal-device-manager-1.1.1.tar.gz
+npm run package        # → release/rascal-device-manager-1.1.2.tar.gz
 ```
 
 Cihazda derleme yapmak isterseniz `install.sh --build` kullanılabilir (Pi Zero 2 W'da önerilmez).
@@ -168,8 +181,8 @@ Cihazda derleme yapmak isterseniz `install.sh --build` kullanılabilir (Pi Zero 
 ### 2. Kurulum (Raspberry Pi üzerinde)
 
 ```bash
-tar xzf rascal-device-manager-1.1.1.tar.gz
-cd rascal-device-manager-1.1.1
+tar xzf rascal-device-manager-1.1.2.tar.gz
+cd rascal-device-manager-1.1.2
 sudo ./scripts/install.sh               # Linux Mode, sistem değişiklikleri KAPALI
 # sudo ./scripts/install.sh --mock      # cihazda yalnızca arayüzü denemek için
 # sudo ./scripts/install.sh --no-start  # servisi başlatmadan
@@ -210,7 +223,7 @@ sudo systemctl restart rascal-device-manager
 
 ### 5. Güncelleme ve kaldırma
 
-> **1.1.0 kurulu cihazlar:** [deploy/MIGRATION-1.1.1.md](deploy/MIGRATION-1.1.1.md) (sıfırdan kurulum gerekmez). **1.0.0:** önce [deploy/MIGRATION-1.1.md](deploy/MIGRATION-1.1.md).
+> **1.1.1 kurulu cihazlar:** [deploy/MIGRATION-1.1.2.md](deploy/MIGRATION-1.1.2.md) (sıfırdan kurulum gerekmez; kanal 100 donanım test prosedürü dahil). **1.1.0:** [deploy/MIGRATION-1.1.1.md](deploy/MIGRATION-1.1.1.md). **1.0.0:** önce [deploy/MIGRATION-1.1.md](deploy/MIGRATION-1.1.md).
 
 ```bash
 sudo ./scripts/update.sh       # yeni paket dizininden; herhangi bir adım veya sağlık kontrolü başarısızsa uygulama + helper + kütüphane + guard + unit'ler + sudoers birlikte geri yüklenir

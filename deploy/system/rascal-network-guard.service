@@ -7,7 +7,7 @@ After=rascal-ap.service rascal-dhcp.service
 [Service]
 Type=oneshot
 ExecStart=/usr/local/lib/rascal-device-manager/rascal-network-guard check
-TimeoutStartSec=240
+TimeoutStartSec=600
 # No PrivateTmp: wpa_cli / hostapd_cli need their reply sockets in the real /tmp.
 ProtectHome=true
 NoNewPrivileges=true

@@ -11,6 +11,7 @@ export class AccessPointController {
   status = async (_req: Request, res: Response) => ok(res, await this.ap.getStatus());
   config = async (_req: Request, res: Response) => ok(res, await this.ap.getConfig());
   clients = async (_req: Request, res: Response) => ok(res, await this.ap.getClients());
+  radio = async (req: Request, res: Response) => ok(res, await this.ap.radioCapabilities(req.query.fresh === 'true'));
   updateConfig = async (req: Request, res: Response) => accepted(res, await this.ap.updateConfig(body<ApConfigPatchBody>(req), actorOf(req)));
 
   confirm = async (req: Request, res: Response) => {

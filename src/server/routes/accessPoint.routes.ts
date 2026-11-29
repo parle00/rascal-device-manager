@@ -13,5 +13,7 @@ export function accessPointRoutes(c: AppContainer): Router {
   r.post('/config/confirm', ctl.confirm);
   r.post('/config/revert', ctl.revert);
   r.get('/clients', ctl.clients);
+  // Hardware / regulatory channel capabilities (DFS, No-IR, CAC, concurrent channels).
+  r.get('/radio', ctl.radio);
   return r;
 }

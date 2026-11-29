@@ -3,7 +3,7 @@ import { EyeOff, Lock, LockOpen } from 'lucide-react';
 import type { OperationDto, WifiConnectRequest, WifiConnectResultDto, WifiNetworkDto, WifiSecurity } from '@shared/types';
 import { isValidSsid, isValidWpaPassphrase } from '@shared/network';
 import { useConnect } from '@/hooks/queries';
-import { isTerminalStatus, operationToFollowFromError } from '@/lib/operationTracking';
+import { isTerminalStatus } from '@/lib/operationTracking';
 import { useInlineOperationView, useOperationTracker } from '@/features/operations/OperationTracker';
 import { DeviceUnreachableNotice } from '@/features/operations/OperationStatusPanel';
 import { ApiError, errorMessage } from '@/lib/api';
@@ -50,11 +50,18 @@ function useConnectFlow(onFinished: (ok: boolean) => void) {
       follow(res.operationId, req.ssid);
       return null;
     } catch (err) {
-      // 409: an operation is already running (e.g. a rollback) → follow it instead of failing.
-      const existing = operationToFollowFromError(err);
-      if (existing) {
-        follow(existing, '');
-        toast.info('Another network operation is in progress', 'Following it now; you can try again when it has finished.');
+      // 409: ask the backend who holds the lock right now → follow that operation, or retry.
+      if (err instanceof ApiError && err.status === 409 && err.code === 'OPERATION_IN_PROGRESS') {
+        const { decision, id } = await tracker.handleConflict(err, 'wifi.connect');
+        if (decision === 'follow' && id) {
+          notified.current = null;
+          setOpId(id);
+          toast.info('Another network operation is in progress', 'Following it now; you can try again when it has finished.');
+        } else if (decision === 'retry') {
+          toast.info('The previous operation has just finished', 'Please press Connect again.');
+        } else {
+          toast.warning('The device is busy', 'Please wait a moment and try again.');
+        }
         return {};
       }
       if (err instanceof ApiError && err.code === 'VALIDATION_ERROR') return err.fieldErrors();
@@ -188,6 +195,12 @@ export function ConnectDialog({ network, onClose }: { network: WifiNetworkDto | 
         <form id="connect-form" onSubmit={submit} className="space-y-4" noValidate>
           {flow.blocked && <BlockedNotice />}
           <ImpactNotice network={network} />
+          {network.dfs && network.dfs.cacSeconds > 0 && (
+            <Alert tone="info" title={`DFS channel ${network.channel}: about ${network.dfs.cacSeconds} s radar check`}>
+              Before the access point may transmit on this channel it must listen for radar (regulatory requirement). The device's own Wi-Fi is off during this time;
+              your phone or computer may need to rejoin "Rascal-Device" afterwards. This page continues automatically when you are back. If radar is detected, the previous configuration is restored.
+            </Alert>
+          )}
           {network.saved && network.secured && (
             <Switch checked={useSaved} onChange={setUseSaved} label="Use saved password" description="Credentials are stored on the device and never shown." />
           )}

@@ -2,10 +2,10 @@ import { useState } from 'react';
 import { Link } from 'react-router';
 import { ArrowDown, ArrowUp, Bookmark, EyeOff, Link2, Trash2 } from 'lucide-react';
 import type { SavedNetworkDto } from '@shared/types';
-import { isTerminalStatus, operationToFollowFromError } from '@/lib/operationTracking';
+import { isTerminalStatus } from '@/lib/operationTracking';
 import { useOperationTracker } from '@/features/operations/OperationTracker';
 import { useConnect, useForgetSaved, useSavedNetworks, useUpdateSaved } from '@/hooks/queries';
-import { errorMessage } from '@/lib/api';
+import { ApiError, errorMessage } from '@/lib/api';
 import { formatRelative } from '@/lib/format';
 import { CONNECT_STAGE, SECURITY_LABEL } from '@/lib/labels';
 import { Badge, Button, Card, CardHeader, ConfirmDialog, EmptyState, ErrorState, PageHeader, SignalIcon, SkeletonRows, Switch, useToast } from '@/components/ui';
@@ -26,10 +26,10 @@ function useConnectSaved() {
         {
           onSuccess: (r) => tracker.track(r.operationId, 'wifi.connect', n.ssid),
           onError: (e) => {
-            const existing = operationToFollowFromError(e);
-            if (existing) {
-              tracker.track(existing, 'wifi.connect');
-              toast.info('Another network operation is in progress', 'Following it now.');
+            if (e instanceof ApiError && e.status === 409 && e.code === 'OPERATION_IN_PROGRESS') {
+              void tracker.handleConflict(e, 'wifi.connect').then(({ decision }) =>
+                decision === 'follow' ? toast.info('Another network operation is in progress', 'Following it now.') : toast.info('Please try again', 'The device was busy a moment ago.'),
+              );
             } else toast.error('Could not connect', errorMessage(e));
           },
         },

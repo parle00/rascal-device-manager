@@ -108,6 +108,7 @@ case "$mode" in
   check)
     # Same lock as the helper: never act while the panel is changing the network.
     rascal_lock 0 || exit 0
+    rascal_txn_publish
     if rascal_txn_read; then
       if rascal_txn_expired; then
         if (( TXN_FROM_PREVIOUS_BOOT )); then reason="transaction from an earlier boot (interrupted by reboot / power loss)"
@@ -117,7 +118,11 @@ case "$mode" in
       # An open, unexpired transaction belongs to the panel: AP restarts are expected.
       exit 0
     fi
-    supervise
+    supervise || true
+    # Independent of the panel: nudge chrony when the clock is unsynced and wlan0 has a default route.
+    if ! rascal_time_synced && ip -4 route show default dev "$WIFI_IF" 2>/dev/null | grep -q default; then
+      rascal_time_sync "guard" >/dev/null 2>&1 || true
+    fi
     ;;
   rollback)
     rascal_lock 180 || rascal_die "could not acquire the network lock"

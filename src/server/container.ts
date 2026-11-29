@@ -15,6 +15,7 @@ import { DashboardService } from './services/DashboardService';
 import { LoginRateLimiter } from './services/LoginRateLimiter';
 import { OperationService } from './services/OperationService';
 import { SystemService } from './services/SystemService';
+import { TimeSyncService } from './services/TimeSyncService';
 import { WifiService } from './services/WifiService';
 import { KeyedLock, TaskTracker } from './utils/async';
 import { Clock } from './utils/clock';
@@ -43,6 +44,7 @@ export interface AppContainer {
     auth: AuthService;
     operations: OperationService;
     connectivity: ConnectivityService;
+    timeSync: TimeSyncService;
     accessPoint: AccessPointService;
     wifi: WifiService;
     system: SystemService;
@@ -76,11 +78,13 @@ export async function createContainer(config: AppConfig): Promise<AppContainer> 
   const audit = new AuditService(repositories.audit, logger.child('audit'));
   const operations = new OperationService(repositories.operations, bus, logger.child('ops'), clock);
   const auth = new AuthService(config, repositories.users, repositories.sessions, new LoginRateLimiter(config.security.login, clock), audit, logger.child('auth'), clock);
-  const connectivity = new ConnectivityService(providers.wifi, config.network.internetCheckIntervalMs, logger.child('internet'));
+  const scale = config.deviceMode === 'mock' ? config.mock.speed : 1;
+  const connectivity = new ConnectivityService(providers.wifi, { intervalMs: config.network.internetCheckIntervalMs, scale }, logger.child('internet'), bus, clock);
+  const timeSync = new TimeSyncService(providers.system, connectivity, bus, logger.child('time'), clock, { enabled: config.network.timeSyncEnabled, scale });
   const accessPoint = new AccessPointService(providers.accessPoint, providers.wifi, operations, lock, audit, bus, config, logger.child('ap'), tasks, providers.guard, clock);
   const wifi = new WifiService(providers.wifi, accessPoint, repositories.savedNetworks, operations, connectivity, lock, audit, bus, config, logger.child('wifi'), tasks, providers.guard, clock);
   const system = new SystemService(providers.system, operations, audit, bus, config, clock);
-  const dashboard = new DashboardService(system, wifi, accessPoint);
+  const dashboard = new DashboardService(system, wifi, accessPoint, timeSync);
 
   return {
     config,
@@ -91,7 +95,7 @@ export async function createContainer(config: AppConfig): Promise<AppContainer> 
     clock,
     providers,
     repositories,
-    services: { audit, auth, operations, connectivity, accessPoint, wifi, system, dashboard },
+    services: { audit, auth, operations, connectivity, timeSync, accessPoint, wifi, system, dashboard },
   };
 }
 
@@ -121,11 +125,14 @@ export async function initializeContainer(c: AppContainer): Promise<void> {
   await c.providers.guard.initialize();
   await c.services.accessPoint.initialize();
   await c.services.wifi.initialize();
+  c.services.timeSync.start();
 }
 
 export async function disposeContainer(c: AppContainer): Promise<void> {
   c.services.auth.stop();
   c.services.connectivity.stop();
+  c.services.timeSync.stop();
+  c.services.wifi.stopReconciler();
   c.services.accessPoint.stop();
   // Let in-flight operations finish (or time out) before closing the database.
   await c.tasks.drain(5000);

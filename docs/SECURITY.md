@@ -44,13 +44,16 @@ Ek başlıklar (helmet): katı CSP (`default-src 'self'`, harici kaynak yok, `fr
 * sudoers kuralı tek satırdır (`rascal ALL=(root) NOPASSWD: …/rascal-helper`); sudo-rs'in desteklemediği `!requiretty` gibi ayarlar kullanılmaz.
 * Kanal override'ı, transaction ve varsayılan kanal dosyaları root'a aittir ve okunmadan önce sahiplik/izin kontrolünden geçer (`rascal_trusted_file`); panel kullanıcısı bunları sahteleyemez.
 * `PrivateTmp=false` zorunludur (`wpa_cli`/`hostapd_cli` yanıt soketleri). `/tmp` paylaşımlı olduğu için diğer sandbox kısıtları (`ProtectSystem=strict`, `ProtectHome`, kernel korumaları, adres ailesi kısıtı) korunmuştur.
+* (1.1.2) Salt-okuma durum sorguları (`wpa_cli`/`hostapd_cli status`, `timedatectl show`, `chronyc tracking/sources`) servis kullanıcısıyla çalıştırılabilir; bunlar allowlist'tedir ve yalnızca okuma alt komutlarıyla çağrılır. Değişiklik yapan her işlem helper'dan geçer ve audit'e yazılır.
+* (1.1.2) Helper'ın `time-sync` komutu yalnızca `chronyc online/refresh/burst` ve hız sınırlı `systemctl restart chrony` çalıştırır; chrony yapılandırmasına ve NTS kaynaklarına dokunmaz, argüman almaz.
+* (1.1.2) DFS/regülasyon: kanal izni donanımın bildirdiği bayraklara göre helper tarafında **bağımsız** olarak yeniden doğrulanır; radar algılama, CAC veya ülke kodu hiçbir koşulda devre dışı bırakılmaz ya da değiştirilmez.
 * Mock Mode'da `CommandRunner` hiç yüklenmez; Linux Mode'da mutasyonlar iki ayrı anahtarla kapalıdır (`LINUX_ALLOW_SYSTEM_CHANGES`, `ALLOW_CHANGES`).
 
 ## 5. Ağ seviyesi
 
 * Production'da `HOST=192.168.1.1`: panel yalnızca yerel AP arayüzünde dinler. `wlan0` ile bağlanılan ev/ofis ağından erişilemez.
 * `ALLOWED_CLIENT_CIDRS=192.168.1.0/24`: uygulama seviyesinde ikinci kontrol.
-* Panel hiçbir harici kaynağa bağımlı değildir (CDN, font, ikon servisi yok). Tek dış bağlantı, Linux Mode'da İnternet erişimini test eden TCP denemeleridir (`INTERNET_CHECK_TARGETS`).
+* Panel hiçbir harici kaynağa bağımlı değildir (CDN, font, ikon servisi yok). Tek dış bağlantılar, Linux Mode'da İnternet erişimini test eden ve yalnızca wlan0 üzerinden gönderilen probe'lardır (`INTERNET_PROBES`: TCP, DNS, isteğe bağlı HTTPS — sertifika doğrulaması asla kapatılmaz; saat kaynaklı sertifika hataları ayrı raporlanır).
 
 ## 6. HTTP ile yerel erişim vs. HTTPS ile güvenli erişim
 

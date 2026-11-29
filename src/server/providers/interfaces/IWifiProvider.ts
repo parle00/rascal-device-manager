@@ -1,4 +1,4 @@
-import type { InternetStatusDto, WifiLinkState, WifiSecurity } from '@shared/types';
+import type { InternetProbeResultDto, WifiLinkState, WifiSecurity } from '@shared/types';
 
 /** One BSS as seen in a scan. Hidden networks have an empty SSID. */
 export interface WifiScanResult {
@@ -123,6 +123,19 @@ export interface CommitOptions {
   persist: boolean;
 }
 
+/** One Internet check through the station interface. */
+export interface InternetProbeOutcome {
+  /** not_ready = IP / default route via wlan0 not in place yet (retry soon, not a failure). */
+  status: 'available' | 'unavailable' | 'not_ready';
+  latencyMs: number | null;
+  detail: string | null;
+  /** HTTPS failed with "certificate not yet valid/expired": the device clock is wrong, not the network. */
+  clockSkewSuspected: boolean;
+  /** DNS works but no TCP/HTTPS, or an HTTPS redirect: possible captive portal / isolated LAN. */
+  limitedHint: boolean;
+  probes: InternetProbeResultDto[];
+}
+
 export interface IWifiProvider {
   readonly interfaceName: string;
 
@@ -160,6 +173,6 @@ export interface IWifiProvider {
   setPriority(ssid: string, providerRef: string | null, priority: number): Promise<void>;
   setAutoConnect(ssid: string, providerRef: string | null, enabled: boolean): Promise<void>;
 
-  /** Checks Internet reachability through the station interface. */
-  probeInternet(link: WifiLinkInfo): Promise<InternetStatusDto>;
+  /** Checks Internet reachability strictly through the station interface. */
+  probeInternet(link: WifiLinkInfo): Promise<InternetProbeOutcome>;
 }

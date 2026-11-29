@@ -104,7 +104,7 @@ export function ConnectionProgress({ op, secured, expectChannelChange = false }:
         <Alert tone={result.outcome === 'internet_available' ? 'success' : 'warning'} title={CONNECT_STAGE[op.stage]?.label ?? 'Connected'}>
           {result.outcome === 'internet_available'
             ? `IP address ${result.ipAddress ?? '—'}. The device has Internet access.`
-            : `IP address ${result.ipAddress ?? '—'}. The network is reachable but the Internet is not (captive portal or isolated network).`}
+            : `IP address ${result.ipAddress ?? '—'}. Internet access was not confirmed yet. The device keeps checking (after 2, 5 and 10 s, then every 30 s) and the status updates automatically. A missing Internet connection never undoes a working Wi-Fi connection.`}
         </Alert>
       )}
       {terminal && op.status !== 'succeeded' && (result?.rollbackVerified ?? true) && (

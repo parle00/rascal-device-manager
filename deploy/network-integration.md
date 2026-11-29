@@ -141,7 +141,7 @@ Tek radyolu çipte (`brcmfmac`) `ap0` ve `wlan0` aynı anda farklı kanallarda �
    * `none` — aynı kanal, kesinti yok
    * `channel-change` — AP aynı bantta başka kanala taşınacak (istemciler birkaç saniye kopar)
    * `band-change` — AP 2.4 ⇄ 5 GHz değiştirecek; yalnızca 2.4 GHz destekleyen cihazlar paneli kaybedebilir
-   * `unsupported` — DFS (52–144) veya 6 GHz kanalı; AP bu kanallarda yayın yapamaz, bağlantıya izin verilmez
+   * `unsupported` — donanım/regülasyon AP'nin bu kanalda yayın yapmasına izin vermiyor (disabled, No-IR, DFS offload yok, kanal radar nedeniyle `unavailable`, CAC sınırı aşılıyor, 6 GHz). Arayüz teknik nedeni ve **aynı modemin** desteklenen alternatif bantlarını gösterir (ör. `TURKSAT-KABLONET-2.4G-hRQy`). 1.1.2'den itibaren DFS kanalları **statik olarak engellenmez**, bkz. §7.1
 2. **Bağlantı akışı (1.1.0):**
    1. *backing_up* — wlan0 snapshot'ı (tüm ağların önceliği ve etkin/pasif durumu, `wpa-wlan0.conf` yedeği), AP kanalı; helper ile root'a ait **guard transaction** açılır
    2. *disconnecting* — `wpa_cli disconnect` (wpa_supplicant `select_network`/`reconnect` gelene kadar kendiliğinden bağlanmaz), `ip -4 addr flush dev wlan0` (eski adres yeni lease sanılamaz)
@@ -159,6 +159,34 @@ Tek radyolu çipte (`brcmfmac`) `ap0` ve `wlan0` aynı anda farklı kanallarda �
 * `iw list` çıktısında `valid interface combinations` bölümünde `#{ managed } <= 1, #{ AP } <= 1, ... #channels <= 1` olmalı.
 * Bazı sürücülerde STA'nın farklı kanala bağlanması AP'yi otomatik düşürür; bu durumda helper'daki `ap-set-channel` sırası (önce AP, sonra STA) korunmalıdır.
 * 5 GHz AP için hostapd yapılandırmasında `country_code`, `ieee80211d=1`, `hw_mode=a` ve uygun `ht_capab/vht` ayarları gerekebilir. Güvenilirlik için STA ağlarının 2.4 GHz'de tutulması önerilir.
+
+### 7.1 DFS / 5 GHz yetenek kontrolü (1.1.2)
+
+Karar sabit listeye değil, cihazın kendi bildirdiğine dayanır:
+
+| Kaynak | Okunan |
+|---|---|
+| `iw dev` → `wiphy N` | AP ve STA'nın aynı radyoyu paylaşıp paylaşmadığı |
+| `iw phy phyN info` | Her kanal için `disabled`, `no IR`, `radar detection`, `DFS state: usable/available/unavailable`, `DFS CAC time`; `DFS_OFFLOAD` genişletilmiş özelliği; `valid interface combinations` içindeki `#channels <= N` |
+| `iw reg get` | Ülke kodu ve DFS bölgesi (ör. `country TR: DFS-ETSI`) |
+
+STA ve AP ayrı değerlendirilir:
+
+* **STA** (wlan0 istemci): `disabled` olmayan her kanala bağlanabilir. Radar kanallarında CAC gerekmez (radar algılama erişim noktasının işidir).
+* **AP** (ap0): `disabled` → hayır. `no IR` (radar dışı) → hayır. Radar kanalı → yalnızca `ALLOW_DFS=auto`, sürücüde `DFS_OFFLOAD`, ülke kodu ayarlı, DFS durumu `unavailable` değil ve CAC ≤ `WIFI_DFS_MAX_CAC_SECONDS` (varsayılan 120 sn; hava radarı kanalları 120–128'in 600 sn'lik CAC'ı bu yüzden reddedilir) ise evet.
+* **Tek radyo** (`#channels <= 1`, `WIFI_RADIO_MODE=shared`): AP STA'nın kanalına geçmek zorundadır; AP o kanalda yayın yapamıyorsa bağlantı **başlamadan** `422 NOT_SUPPORTED` ile reddedilir (gerekçe + alternatifler). Yerel erişim her zaman STA'dan önceliklidir.
+* **İkinci radyo için altyapı**: `WIFI_RADIO_MODE=dual` veya `#channels > 1` olduğunda AP etkisi `none` olur; AP kanalı STA'dan bağımsızdır. (İkinci modül henüz test edilmedi.)
+
+Radar kanalına geçişte:
+
+1. `rascal_apply_channel` `hostapd-ap0.conf`'a `ieee80211d=1` ve `ieee80211h=1` yazar (radar dışı kanalda `ieee80211h` silinir). `country_code` değiştirilmez.
+2. hostapd CAC boyunca `state=DFS` bildirir; panel, helper, `rascal-ap-ready.sh` ve guard bu süreyi **başarı saymaz**, yalnızca `state=ENABLED` (AP-ENABLED) yayında sayılır.
+3. Bütçeler CAC'ı içerir: AP geçiş bütçesi = `WIFI_AP_SWITCH_TIMEOUT_SECONDS` + CAC; helper `ap-set-channel` bekleme = 20 sn + CAC; guard transaction süresi = toplam + rollback + 2×CAC + margin; `rascal-network-guard.service` `TimeoutStartSec=600`.
+4. `rascal-ap.service` için CAC'dan uzun bir başlangıç süresi gerekir: `deploy/system/rascal-ap.service.d-dfs-timeout.conf.example` → `/etc/systemd/system/rascal-ap.service.d/20-dfs-timeout.conf` (`TimeoutStartSec=240`).
+5. CAC sırasında veya sonrasında radar algılanırsa (`DFS-RADAR-DETECTED`, kanal `unavailable` olur): bağlantı işlemi başarısız sayılır, normal rollback çalışır (önceki kanal / önceki ağ), mesajda radar nedeni yazılır. Kurtarma/guard `rascal_dfs_fallback` ile izin verilen bir kanala (sonuçta `DEFAULT_CHANNEL`) döner. `rascal-ap-setup.sh` izin verilmeyen bir kanalla asla başlamaz.
+6. `AP_CHANNEL_SWITCH=csa` DFS hedeflerinde kullanılmaz (CSA radar kanalına CAC'sız geçemez); her zaman restart + CAC.
+
+Yetenek raporu: `GET /api/access-point/radio` (`?fresh=true`), panelde **Access Point → Radio capabilities**. Donanım testi: `deploy/MIGRATION-1.1.2.md` §7.
 
 ## 8. Zaman aşımı, yedekleme ve otomatik rollback
 
@@ -217,6 +245,27 @@ Durum: `/run/rascal-helper/guard.state` (`STATE=healthy|degraded|recovering|unhe
 
 Aynı kanal ve bantta hedef ağa geçişte AP yeniden başlatılmaz. Farklı kanala geçişte `AP_CHANNEL_SWITCH=csa` ile hostapd CHAN_SWITCH denenebilir (varsayılan kapalı, Pi'de doğrulanmadı, aynı bant, `iw` ile doğrulanır, olmazsa restart). Bant değişimi her zaman restart'tır.
 
+### İnternet kontrolü (1.1.2)
+
+İnternet durumu Wi-Fi bağlantısından **bağımsızdır** ve hiçbir zaman rollback'e yol açmaz.
+
+* **Hazırlık:** wlan0'da IPv4 adresi ve wlan0 üzerinden default route yoksa sonuç `not_ready` → arayüzde "Checking…" (yanlış "No Internet" yok).
+* **Probelar** (`INTERNET_PROBES`): `tcp:host:port`, `dns:name` (Wi-Fi bağlantısının DNS sunucuları, wlan0 adresinden), `https:url` (sertifika doğrulaması **açık**). Her hedef için `ip route get` ile çıkış arayüzü kontrol edilir; wlan0 dışından çıkan hedef sayılmaz (Ethernet varken yanlış pozitif yok).
+* **Tekrar:** başarısız/hazır olmayan kontrolden sonra 2, 5, 10 sn; sonra her 30 sn (`INTERNET_CHECK_INTERVAL_SECONDS`).
+* **Bayat sonuç:** her sonuç ağ kimliğine (`ssid|bssid|ip`) bağlıdır; ağ değişince eski probe sonucu atılır. Her tamamlanan kontrol `checkedAt`'i günceller.
+* **Saat:** `CERT_NOT_YET_VALID`/`CERT_HAS_EXPIRED` gibi hatalar "cihaz saati senkron değil" olarak sınıflanır, İnternet yok sayılmaz; doğrulama kapatılmaz.
+* **Captive portal / kısıtlı:** tek bir başarısız HTTPS değil, art arda 3 kontrolde TCP açık ama DNS/HTTPS başarısız ya da yönlendirme görülürse `limited`.
+
+### Saat senkronizasyonu (1.1.2)
+
+İnternet geldiğinde panel helper'ın `time-sync` komutunu çağırır (guard da senkron değilse ve wlan0 default route varsa çağırır): `chronyc online` → `chronyc refresh` → `chronyc burst 4/4`. `chrony` yalnızca hiç kaynak yoksa ve son restart'tan beri `TIME_RESTART_MIN_INTERVAL` (1800 sn) geçtiyse yeniden başlatılır; burst'ler arası en az `TIME_BURST_MIN_INTERVAL` (60 sn). İnternet yoksa hiçbir şey yapılmaz (restart döngüsü yok). Çağrı arka plandadır, bağlantı akışını bekletmez. **NTS kaynakları ve chrony yapılandırması değiştirilmez.** Dashboard: System Time, Time Zone, NTP Status, Clock Synchronized, Last Successful Sync (`GET /api/system/time`, `POST /api/system/time/sync`).
+
+### Durum okumaları ve sudo gürültüsü (1.1.2)
+
+* `wpa_cli status` / `hostapd_cli status` gibi salt-okuma sorguları, servis kullanıcısı kontrol soketine erişebiliyorsa (`netdev` grubu, `ctrl_interface ... GROUP=netdev`) **doğrudan** yapılır (`LINUX_DIRECT_STATUS_READS=true`); erişilemezse helper'a düşülür. Böylece her poll'da bir sudo/PAM oturumu açılmaz. Değişiklik yapan tüm komutlar hâlâ helper üzerinden gider ve audit'e yazılır.
+* Guard transaction durumu herkesin okuyabildiği `/run/rascal-helper/transaction.status` dosyasından okunur (sır içermez); yoksa helper `txn-status`.
+* Aynı anda gelen istekler birleştirilir (coalescing) ve kısa süreli önbelleklenir; herhangi bir değişiklikten sonra önbellek temizlenir.
+
 ### Kanal override'ı ve normal açılış
 
 | Durum | `rascal-ap-setup.sh` kanal kaynağı |
@@ -262,6 +311,10 @@ Linux provider'ları geliştirme ortamında çalıştırılmadı. Çıktı ayrı
 - [ ] `journalctl` erişimi (`systemd-journal` grubu) ve `systemctl show` çıktıları.
 - [ ] `ProtectSystem=strict` altında helper'ın yalnızca `/etc/rascal-device-manager`, `/var/lib/rascal-helper`, `/run/rascal-helper` ve `/tmp`'ye yazdığı.
 - [ ] `hostapd_cli -i ap0 status` için kontrol soketinin (`ctrl_interface`) hostapd yapılandırmasında tanımlı olduğu.
+- [ ] (1.1.2) `iw phy phyN info` çıktısının ayrıştırılması: kanal bayrakları, `DFS state`, `DFS CAC time`, `DFS_OFFLOAD` (Radio capabilities kartı cihazın gerçek değerlerini göstermeli).
+- [ ] (1.1.2) Kanal 100'de AP + STA: CAC sonrası `AP-ENABLED`, istemciler 5 GHz AP'ye bağlanabiliyor (bkz. `MIGRATION-1.1.2.md` §7).
+- [ ] (1.1.2) Servis kullanıcısının `wpa_cli`/`hostapd_cli` ile doğrudan durum okuyabildiği (okuyamazsa helper'a düşülür, işlev kaybı yok).
+- [ ] (1.1.2) `chronyc online/refresh/burst` helper üzerinden çalışıyor; NTS kaynakları değişmiyor.
 
 ## 11. Sorun giderme
 

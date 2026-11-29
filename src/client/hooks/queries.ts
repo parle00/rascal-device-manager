@@ -21,8 +21,11 @@ import {
   type WifiConnectRequest,
   type WifiNetworksDto,
   type WifiStatusDto,
+  type RadioCapabilitiesDto,
+  type TimeStatusDto,
 } from '@shared/types';
 import { api } from '@/lib/api';
+import { pollingMode } from '@/lib/pollingMode';
 
 export const qk = {
   meta: ['meta'] as const,
@@ -43,33 +46,42 @@ export const qk = {
 export const useMeta = () => useQuery({ queryKey: qk.meta, queryFn: () => api.get<AppMetaDto>('/meta'), staleTime: 60_000 });
 
 export const useDashboard = () =>
-  useQuery({ queryKey: qk.dashboard, queryFn: () => api.get<DashboardSummaryDto>('/dashboard/summary'), refetchInterval: 5000 });
+  useQuery({ queryKey: qk.dashboard, queryFn: () => api.get<DashboardSummaryDto>('/dashboard/summary'), refetchInterval: () => pollingMode.pick(3000, 10_000) });
 
 export const useWifiStatus = (fast = false) =>
-  useQuery({ queryKey: qk.wifiStatus, queryFn: () => api.get<WifiStatusDto>('/wifi/status'), refetchInterval: fast ? 2000 : 8000 });
+  useQuery({ queryKey: qk.wifiStatus, queryFn: () => api.get<WifiStatusDto>('/wifi/status'), refetchInterval: () => pollingMode.pick(2000, fast ? 5000 : 10_000) });
 
 export const useWifiNetworks = () =>
   useQuery({
     queryKey: qk.wifiNetworks,
     queryFn: () => api.get<WifiNetworksDto>('/wifi/networks'),
     // Poll quickly while a scan is running, slowly otherwise.
-    refetchInterval: (q) => (q.state.data?.scanning || !q.state.data?.scannedAt ? 1000 : 15000),
+    refetchInterval: (q) => (q.state.data?.scanning || !q.state.data?.scannedAt ? 1000 : 20_000),
   });
 
 export const useSavedNetworks = () => useQuery({ queryKey: qk.saved, queryFn: () => api.get<SavedNetworkDto[]>('/wifi/saved'), refetchInterval: 15000 });
 
-export const useApStatus = (interval = 8000) =>
-  useQuery({ queryKey: qk.apStatus, queryFn: () => api.get<AccessPointStatusDto>('/access-point/status'), refetchInterval: interval });
+export const useApStatus = (interval = 15_000) =>
+  useQuery({
+    queryKey: qk.apStatus,
+    queryFn: () => api.get<AccessPointStatusDto>('/access-point/status'),
+    refetchInterval: (q) => (q.state.data?.pendingChange ? 5000 : pollingMode.pick(4000, interval)),
+  });
+
+export const useRadioCapabilities = () =>
+  useQuery({ queryKey: ['ap', 'radio'], queryFn: () => api.get<RadioCapabilitiesDto>('/access-point/radio'), staleTime: 60_000 });
+
+export const useTimeStatus = () => useQuery({ queryKey: ['system', 'time'], queryFn: () => api.get<TimeStatusDto>('/system/time'), refetchInterval: 30_000 });
 
 export const useApConfig = () => useQuery({ queryKey: qk.apConfig, queryFn: () => api.get<AccessPointConfigDto>('/access-point/config') });
 
 export const useApClients = () =>
-  useQuery({ queryKey: qk.apClients, queryFn: () => api.get<ConnectedClientDto[]>('/access-point/clients'), refetchInterval: 5000 });
+  useQuery({ queryKey: qk.apClients, queryFn: () => api.get<ConnectedClientDto[]>('/access-point/clients'), refetchInterval: 10_000 });
 
 export const useSystemInfo = () => useQuery({ queryKey: qk.sysInfo, queryFn: () => api.get<SystemInfoDto>('/system/info'), refetchInterval: 30000 });
 
 export const useSystemResources = () =>
-  useQuery({ queryKey: qk.sysResources, queryFn: () => api.get<SystemResourcesDto>('/system/resources'), refetchInterval: 3000 });
+  useQuery({ queryKey: qk.sysResources, queryFn: () => api.get<SystemResourcesDto>('/system/resources'), refetchInterval: 5000 });
 
 export const useSystemServices = () =>
   useQuery({ queryKey: qk.sysServices, queryFn: () => api.get<ServiceStatusDto[]>('/system/services'), refetchInterval: 10000 });

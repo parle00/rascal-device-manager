@@ -53,6 +53,12 @@ else
 fi
 
 rascal_valid_channel "$channel" "$hw" || { channel=6; hw=g; source_=fallback; }
+# Hardware/regulatory check (DFS: radar offload, DFS state, CAC limit, country code). Never force a
+# channel the AP may not use — local access matters more than following the station.
+if ! rascal_ap_channel_allowed "$channel" "$hw"; then
+  rascal_log "channel $channel ($hw) not allowed for the AP: $AP_DENY_REASON — using channel $DEFAULT_CHANNEL"
+  channel="$DEFAULT_CHANNEL"; hw="$DEFAULT_HW_MODE"; source_=fallback
+fi
 rascal_apply_channel "$channel" "$hw"
 rascal_write_kv_file "$CHANNEL_STATE_FILE" 0644 "CHANNEL=$channel" "HW_MODE=$hw" "SOURCE=$source_" "AT_MONO=$uptime_s"
 # A fresh start makes the configuration authoritative again: forget any pending drift.

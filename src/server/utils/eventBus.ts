@@ -14,6 +14,8 @@ export interface DomainEvents {
   'ap.state.changed': { state: string };
   'system.power': { action: 'reboot' | 'shutdown'; simulated: boolean };
   'auth.login': { username: string; ip: string | null };
+  'internet.changed': { status: string; key: string | null };
+  'time.synced': { at: string };
 }
 
 export class EventBus {

@@ -6,6 +6,8 @@ import { Clock } from '../../src/server/utils/clock';
 import { createLogger } from '../../src/server/utils/logger';
 import { validateApConfig } from '../../src/server/services/AccessPointService';
 import { computeApImpact } from '../../src/server/services/WifiService';
+import { buildChannels } from '../../src/server/services/channelPolicy';
+import { buildMockRadio } from '../../src/server/providers/mock/MockEnvironment';
 
 describe('CommandRunner argument safety (no processes are started)', () => {
   const runner = new CommandRunner({ helperPath: '/usr/local/lib/rascal-device-manager/rascal-helper', useSudo: true, logger: createLogger('test') });
@@ -58,13 +60,20 @@ describe('LoginRateLimiter', () => {
 });
 
 describe('domain rules', () => {
-  it('computes AP channel impact for a single radio', () => {
+  it('computes AP channel impact for a single radio from the hardware capabilities', () => {
+    const caps = (profile: 'bcm43455' | 'no-dfs') => {
+      const r = buildMockRadio(profile);
+      return { phy: 'phy0', country: r.country, dfsRegion: r.dfsRegion, dfsOffload: r.dfsOffload, channelSwitch: true, maxConcurrentChannels: 1, mode: 'shared' as const, dfsMaxCacSeconds: 120, channels: buildChannels(r.channels, { dfsOffload: r.dfsOffload, country: r.country, dfsMaxCacSeconds: 120 }), detectedAt: '', source: 'mock' as const };
+    };
     const ap = { channel: 6, band: '2.4GHz' as const };
-    expect(computeApImpact(6, '2.4GHz', ap)).toBe('none');
-    expect(computeApImpact(1, '2.4GHz', ap)).toBe('channel-change');
-    expect(computeApImpact(36, '5GHz', ap)).toBe('band-change');
-    expect(computeApImpact(100, '5GHz', ap)).toBe('unsupported');
-    expect(computeApImpact(37, '6GHz', ap)).toBe('unsupported');
+    const dfs = caps('bcm43455');
+    expect(computeApImpact(6, '2.4GHz', ap, dfs)).toBe('none');
+    expect(computeApImpact(1, '2.4GHz', ap, dfs)).toBe('channel-change');
+    expect(computeApImpact(36, '5GHz', ap, dfs)).toBe('band-change');
+    expect(computeApImpact(100, '5GHz', ap, dfs)).toBe('band-change'); // DFS with offload: allowed (after CAC)
+    expect(computeApImpact(100, '5GHz', ap, caps('no-dfs'))).toBe('unsupported'); // no radar detection for the AP
+    expect(computeApImpact(144, '5GHz', ap, dfs)).toBe('unsupported'); // disabled in TR
+    expect(computeApImpact(37, '6GHz', ap, dfs)).toBe('unsupported');
   });
 
   it('validates AP addressing', () => {

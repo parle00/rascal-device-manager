@@ -11,8 +11,11 @@ import type {
   WifiNetworksDto,
   WifiSecurity,
   WifiStatusDto,
+  WifiBand,
+  RadioCapabilitiesDto,
 } from '@shared/types';
-import { bandFromFrequency, frequencyToChannel, isValidWpaPassphrase, signalLevelFromDbm, signalQualityFromDbm } from '@shared/network';
+import { bandFromFrequency, channelToFrequency, frequencyToChannel, isValidWpaPassphrase, signalLevelFromDbm, signalQualityFromDbm } from '@shared/network';
+import { assessChannel, looksLikeSameRouter } from './channelPolicy';
 import type { AppConfig } from '../config/env';
 import type { SavedNetwork, SecretType } from '../models';
 import type { INetworkGuard, IWifiProvider, WifiCredential, WifiLinkInfo, WifiScanResult, WifiSnapshot } from '../providers/interfaces';
@@ -20,7 +23,7 @@ import type { SavedNetworkRepository } from '../repositories/SavedNetworkReposit
 import { TimeoutError, withTimeout, type KeyedLock, type TaskTracker } from '../utils/async';
 import { deriveWpaPsk } from '../utils/crypto';
 import type { EventBus } from '../utils/eventBus';
-import { Errors } from '../utils/errors';
+import { AppError, Errors } from '../utils/errors';
 import type { Logger } from '../utils/logger';
 import type { Clock } from '../utils/clock';
 import { nowIso } from '../utils/time';
@@ -31,14 +34,14 @@ import type { ConnectivityService } from './ConnectivityService';
 import type { OperationService } from './OperationService';
 
 const UNSUPPORTED_SECURITY: WifiSecurity[] = ['wpa2-enterprise', 'wep'];
-const DFS_CHANNELS = { min: 52, max: 144 };
 
-/** Computes how joining a network on `channel` affects the AP (single radio, AP+STA). */
-export function computeApImpact(channel: number, band: string, ap: { channel: number; band: ApBand }): ApChannelImpact {
-  if (band === '6GHz') return 'unsupported';
-  if (band === '5GHz' && channel >= DFS_CHANNELS.min && channel <= DFS_CHANNELS.max) return 'unsupported';
-  if (band !== ap.band) return 'band-change';
-  return channel === ap.channel ? 'none' : 'channel-change';
+/**
+ * How joining a network on `channel` affects the AP. Decided from the radio's real capabilities
+ * (iw phy / iw reg: disabled, No-IR, radar/DFS state, CAC, DFS offload, #channels) — there is no
+ * static channel blacklist any more. See channelPolicy.ts.
+ */
+export function computeApImpact(channel: number, band: WifiBand, ap: { channel: number; band: ApBand }, caps: RadioCapabilitiesDto): ApChannelImpact {
+  return assessChannel({ channel, band, frequencyMhz: channelToFrequency(channel, band) }, ap, caps).impact;
 }
 
 /**
@@ -86,7 +89,7 @@ interface ConnectPlan {
   save: boolean;
   autoConnect: boolean;
   saved: SavedNetwork | null;
-  target: { channel: number; band: ApBand } | null;
+  target: { channel: number; band: ApBand; cacMs: number; dfs: boolean } | null;
   priority: number;
 }
 
@@ -139,20 +142,65 @@ export class WifiService {
     };
   }
 
-  /** Guard deadline: always later than the app's own total + rollback budgets (never races them). */
-  private guardTimeoutSeconds(): number {
+  /**
+   * Guard deadline: always later than the app's own total + rollback budgets (never races them).
+   * DFS: the forward switch and a rollback onto a DFS channel may each need a full CAC.
+   */
+  private guardTimeoutSeconds(extraCacMs = 0): number {
     const b = this.config.network.budgets; // real seconds: the guard runs on real time
-    return Math.ceil((b.totalMs + b.rollbackMs + this.config.linux.guardMarginMs) / 1000);
+    return Math.ceil((b.totalMs + b.rollbackMs + 2 * extraCacMs + this.config.linux.guardMarginMs) / 1000);
   }
+
+  /** Scales a real-time duration like the other budgets (mock mode divides by MOCK_SPEED). */
+  private scaled(ms: number): number {
+    return this.config.deviceMode === 'mock' ? Math.max(1, Math.round(ms / this.config.mock.speed)) : ms;
+  }
+
+  private reconcileTimer: NodeJS.Timeout | null = null;
 
   async initialize(): Promise<void> {
     await this.provider.initialize();
     await this.recoverInterruptedTransaction();
     this.connectivity.start();
+    this.reconcileTimer = setInterval(() => this.reconcileNetworkState(), Math.max(1000, this.scaled(30_000)));
+    this.reconcileTimer.unref();
     if (this.config.network.autoConnectOnStartup) {
       // Fire and forget: startup must not block on radio operations.
       this.tasks.run(() => this.autoConnect().catch((err) => this.logger.warn('Auto-connect failed', { error: (err as Error).message })));
     }
+  }
+
+  stopReconciler(): void {
+    if (this.reconcileTimer) clearInterval(this.reconcileTimer);
+  }
+
+  /**
+   * Safety net keeping "network lock ⇔ running operation" consistent (field report: the UI kept
+   * saying "Another network operation is in progress" after a successful connection):
+   *  - lock held by an operation that is finished (or missing) → release it
+   *  - a network operation still "running" that does not hold the lock → it is orphaned → interrupted
+   * An AP change awaiting confirmation legitimately holds the lock and is left alone.
+   */
+  reconcileNetworkState(): string[] {
+    const actions: string[] = [];
+    const holder = this.lock.holder(NETWORK_LOCK);
+    if (holder && /^[0-9a-f-]{36}$/i.test(holder)) {
+      const op = this.operations.get(holder);
+      if (!op || (op.status !== 'running' && op.status !== 'pending' && op.status !== 'awaiting_confirmation')) {
+        this.lock.release(NETWORK_LOCK, holder);
+        actions.push(`released lock of finished operation ${holder}`);
+      }
+    }
+    const current = this.lock.holder(NETWORK_LOCK);
+    for (const type of ['wifi.connect', 'wifi.disconnect', 'ap.config'] as const) {
+      for (const op of this.operations.active(type)) {
+        if (op.status !== 'running' || op.id === current) continue;
+        this.operations.finish(op.id, 'interrupted', { message: 'The operation lost its network lock and was closed by the consistency check.', errorCode: 'INTERRUPTED' });
+        actions.push(`closed orphaned operation ${op.id}`);
+      }
+    }
+    if (actions.length) this.logger.warn('network state reconciled', { actions });
+    return actions;
   }
 
   /**
@@ -189,6 +237,8 @@ export class WifiService {
 
   async getStatus(): Promise<WifiStatusDto> {
     const [link, txn] = await Promise.all([this.provider.getLink(), this.guard.pending().catch(() => null)]);
+    const holder = this.lock.holder(NETWORK_LOCK);
+    const holderIsOp = !!holder && /^[0-9a-f-]{36}$/i.test(holder);
     const savedNet = link.ssid ? this.saved.findBySsid(link.ssid) : null;
     const active = this.operations.active('wifi.connect')[0] ?? this.operations.active('wifi.disconnect')[0];
     const channel = link.frequencyMhz ? frequencyToChannel(link.frequencyMhz) : null;
@@ -212,7 +262,7 @@ export class WifiService {
       linkSpeedMbps: link.linkSpeedMbps,
       connectedSince: link.connectedSince,
       savedNetworkId: savedNet?.id ?? null,
-      internet: link.state === 'connected' ? this.connectivity.get() : { status: 'unavailable', checkedAt: null, latencyMs: null },
+      internet: this.connectivity.get(link),
       activeOperationId: active?.id ?? null,
       networkGuard: {
         pending: !!txn,
@@ -220,6 +270,7 @@ export class WifiService {
         deadlineAt: txn ? new Date(this.clock.wallNow() + txn.remainingSeconds * 1000).toISOString() : null,
         remainingSeconds: txn?.remainingSeconds ?? null,
       },
+      networkLock: { held: !!holder, operationId: holderIsOp ? holder : null, kind: holder ? (holderIsOp ? 'operation' : 'recovery') : null },
     };
   }
 
@@ -227,7 +278,7 @@ export class WifiService {
     if (!this.scan.scannedAt && !this.scan.operationId && !this.lock.holder(NETWORK_LOCK)) {
       this.startScan(SYSTEM_ACTOR);
     }
-    const [link, radio] = await Promise.all([this.provider.getLink(), this.ap.currentRadio()]);
+    const [link, radio, caps] = await Promise.all([this.provider.getLink(), this.ap.currentRadio(), this.ap.radioCapabilities()]);
     const savedList = this.saved.list();
     const savedBySsid = new Map(savedList.map((s) => [s.ssid, s]));
 
@@ -244,8 +295,10 @@ export class WifiService {
       const channel = frequencyToChannel(r.frequencyMhz);
       const savedNet = r.ssid ? savedBySsid.get(r.ssid) : undefined;
       const connected = link.state === 'connected' && !!r.ssid && link.ssid === r.ssid;
+      const a = assessChannel({ channel, band, frequencyMhz: r.frequencyMhz }, radio, caps);
       // While connected, the AP already sits on the STA's channel: joining that network has no impact.
-      const impact = connected ? 'none' : computeApImpact(channel, band, radio);
+      const impact = connected ? 'none' : a.impact;
+      const securityReason = UNSUPPORTED_SECURITY.includes(r.security) ? `${r.security === 'wep' ? 'WEP' : 'WPA2-Enterprise'} networks are not supported by this device.` : null;
       return {
         id: r.bssid,
         ssid: r.ssid,
@@ -259,13 +312,25 @@ export class WifiService {
         band,
         security: r.security,
         secured: r.security !== 'open',
-        supported: !UNSUPPORTED_SECURITY.includes(r.security) && impact !== 'unsupported',
+        supported: !securityReason && impact !== 'unsupported',
         connected,
         saved: !!savedNet,
         savedNetworkId: savedNet?.id ?? null,
         apChannelImpact: impact,
+        dfs: a.dfs && impact !== 'unsupported' ? { cacSeconds: Math.round(a.cacMs / 1000) } : null,
+        unsupportedReason: securityReason ?? (impact === 'unsupported' ? a.reason : null),
+        alternatives: [],
       };
     });
+    // For networks the device cannot join: suggest supported networks of the same router.
+    for (const n of networks) {
+      if (n.supported || n.hidden) continue;
+      n.alternatives = networks
+        .filter((o) => o.supported && !o.hidden && looksLikeSameRouter(n, o))
+        .sort((x, y) => y.signalDbm - x.signalDbm)
+        .slice(0, 3)
+        .map((o) => o.id);
+    }
     networks.sort((a, b) => Number(b.connected) - Number(a.connected) || b.signalDbm - a.signalDbm);
 
     return { networks, scannedAt: this.scan.scannedAt, scanning: !!this.scan.operationId, activeScanOperationId: this.scan.operationId };
@@ -319,11 +384,17 @@ export class WifiService {
     if (scanned) {
       const band = bandFromFrequency(scanned.frequencyMhz);
       const channel = frequencyToChannel(scanned.frequencyMhz);
-      const radio = await this.ap.currentRadio();
-      if (computeApImpact(channel, band, radio) === 'unsupported') {
-        throw Errors.notSupported(`Channel ${channel} (${band}) cannot be shared with the local access point (DFS/6 GHz). Use a 2.4 GHz or non-DFS 5 GHz network.`);
+      // Fresh capabilities: the DFS state of a channel can change (radar → unavailable).
+      const [radio, caps] = await Promise.all([this.ap.currentRadio(), this.ap.radioCapabilities(true)]);
+      const a = assessChannel({ channel, band, frequencyMhz: scanned.frequencyMhz }, radio, caps);
+      if (a.impact === 'unsupported') {
+        const alternatives = this.scan.results
+          .filter((r) => r.ssid && r.ssid !== ssid && looksLikeSameRouter({ ssid, bssid: scanned.bssid }, r))
+          .filter((r) => assessChannel({ channel: frequencyToChannel(r.frequencyMhz), band: bandFromFrequency(r.frequencyMhz), frequencyMhz: r.frequencyMhz }, radio, caps).impact !== 'unsupported')
+          .map((r) => ({ ssid: r.ssid, bssid: r.bssid, band: bandFromFrequency(r.frequencyMhz), channel: frequencyToChannel(r.frequencyMhz) }));
+        throw new AppError(422, 'NOT_SUPPORTED', a.reason ?? `Channel ${channel} (${band}) cannot be used by this device.`, { channel, band, alternatives });
       }
-      if (band !== '6GHz') target = { channel, band };
+      if (band !== '6GHz') target = { channel, band, cacMs: a.cacMs, dfs: a.dfs };
     }
 
     let credential: WifiCredential;
@@ -411,6 +482,10 @@ export class WifiService {
     const since = () => Math.round(this.clock.monoNow() - t0);
     // Overall upper bound (monotonic: setTimeout is not affected by wall-clock changes).
     const controller = new AbortController();
+    // DFS CAC is waiting time the regulator imposes: it extends the AP-switch and total budgets.
+    const cacMs = plan.target?.cacMs ?? 0;
+    budgets.apSwitchMs += this.scaled(cacMs);
+    budgets.totalMs += this.scaled(cacMs);
     const totalTimer = setTimeout(() => controller.abort(new TimeoutError('total')), budgets.totalMs);
     const remainingTotal = () => Math.max(1, budgets.totalMs - since());
     const bounded = <T>(p: Promise<T>, ms: number, what: string) => withTimeout(p, Math.min(ms, remainingTotal()), what);
@@ -424,7 +499,7 @@ export class WifiService {
       await this.guard.begin({
         id: opId,
         kind: 'wifi.connect',
-        timeoutSeconds: this.guardTimeoutSeconds(),
+        timeoutSeconds: this.guardTimeoutSeconds(Math.max(cacMs, this.config.network.dfsMaxCacSeconds * 1000)),
         wifiBackupId: ctx.snapshot.configBackupId,
         apBackupId: null,
         previousChannel: ctx.previousRadio.channel,
@@ -443,11 +518,16 @@ export class WifiService {
       // 3. Move the AP first (only if the channel/band really differs), then verify it
       const target = plan.target;
       if (target && (target.channel !== ctx.previousRadio.channel || target.band !== ctx.previousRadio.band)) {
-        stage('aligning_channel', `Moving the local access point to channel ${target.channel} (${target.band}); local clients may briefly disconnect`);
+        stage(
+          'aligning_channel',
+          target.cacMs > 0
+            ? `Moving the local access point to DFS channel ${target.channel}: it must listen for radar for about ${Math.round(target.cacMs / 1000)} s before it may transmit. Devices on the local Wi-Fi will disconnect meanwhile and may need to rejoin "Rascal-Device".`
+            : `Moving the local access point to channel ${target.channel} (${target.band}); local clients may briefly disconnect`,
+        );
         ctx.channelChanged = true;
         const apStart = this.clock.monoNow();
         try {
-          await bounded(this.ap.alignChannel(target.channel, target.band), budgets.apSwitchMs, 'AP channel switch');
+          await bounded(this.ap.alignChannel(target.channel, target.band, cacMs), budgets.apSwitchMs, 'AP channel switch');
         } catch (err) {
           if (!(err instanceof TimeoutError)) throw err;
           await this.failAndRollback(opId, plan, 'channel_alignment_failed', `The access point did not finish moving to channel ${target.channel} within its budget.`, ctx, actor);
@@ -457,7 +537,8 @@ export class WifiService {
         const check = await this.ap.verifyHealth(target.channel);
         timing.apSwitchMs = Math.round(this.clock.monoNow() - apStart);
         if (!check.ok) {
-          await this.failAndRollback(opId, plan, 'channel_alignment_failed', `The access point did not come up correctly on channel ${target.channel}: ${check.issues.join('; ')}`, ctx, actor);
+          const radar = target.dfs ? ' (DFS: radar detected or the channel availability check failed — the channel is now blocked)' : '';
+          await this.failAndRollback(opId, plan, 'channel_alignment_failed', `The access point did not come up correctly on channel ${target.channel}${radar}: ${check.issues.join('; ')}`, ctx, actor);
           return;
         }
       } else if (target) {
@@ -595,6 +676,12 @@ export class WifiService {
     actor: ActorContext,
   ): Promise<void> {
     const budgets = this.budgets();
+    // Rolling back onto a DFS channel whose availability expired needs another CAC.
+    if (ctx.previousRadio) {
+      const caps = await this.ap.radioCapabilities(true).catch(() => null);
+      const prevCh = caps?.channels.find((c) => c.channel === ctx.previousRadio!.channel && c.band === ctx.previousRadio!.band);
+      if (prevCh?.radar && prevCh.dfsState !== 'available') budgets.rollbackMs += this.scaled(prevCh.cacMs ?? 60_000);
+    }
     const r0 = this.clock.monoNow();
     const left = () => Math.max(1, budgets.rollbackMs - (this.clock.monoNow() - r0));
     const issues: string[] = [];
@@ -767,11 +854,11 @@ export class WifiService {
     if (!candidates.length) return;
     const results = await this.provider.scan();
     this.scan = { results, scannedAt: nowIso(), operationId: null };
-    const radio = await this.ap.currentRadio();
+    const [radio, caps] = await Promise.all([this.ap.currentRadio(), this.ap.radioCapabilities()]);
     const inRange = candidates.find((c) => {
       const r = results.find((x) => x.ssid === c.ssid);
       if (!r && !c.hidden) return false;
-      return !r || computeApImpact(frequencyToChannel(r.frequencyMhz), bandFromFrequency(r.frequencyMhz), radio) !== 'unsupported';
+      return !r || computeApImpact(frequencyToChannel(r.frequencyMhz), bandFromFrequency(r.frequencyMhz), radio, caps) !== 'unsupported';
     });
     if (!inRange) return;
     this.logger.info(`Auto-connecting to saved network "${inRange.ssid}"`);

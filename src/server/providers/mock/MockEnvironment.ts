@@ -34,6 +34,48 @@ export interface MockNetworkDef {
   authDelayMs?: number;
   /** Simulated (unscaled) DHCP duration, default 1800 ms. */
   dhcpDelayMs?: number;
+  /** Internet becomes reachable only this long (unscaled) after the lease (route/DNS settling). */
+  internetDelayMs?: number;
+}
+
+/** Simulated `iw phy` channel entry. */
+export interface MockRadioChannel {
+  channel: number;
+  frequencyMhz: number;
+  disabled: boolean;
+  noIr: boolean;
+  radar: boolean;
+  dfsState: 'usable' | 'available' | 'unavailable' | null;
+  cacMs: number | null;
+}
+
+export interface MockRadio {
+  dfsOffload: boolean;
+  channelSwitch: boolean;
+  maxConcurrentChannels: number;
+  country: string;
+  dfsRegion: string;
+  channels: MockRadioChannel[];
+}
+
+/**
+ * bcm43455: modelled on the Raspberry Pi 4 investigated on the device (BCM4345/6, brcmfmac,
+ * DFS_OFFLOAD, country TR / DFS-ETSI, channel 100 usable with a 60 s CAC, #channels <= 1).
+ * no-dfs: same chip without DFS offload (radar channels cannot host the AP).
+ */
+export function buildMockRadio(profile: 'bcm43455' | 'no-dfs'): MockRadio {
+  const channels: MockRadioChannel[] = [];
+  for (let ch = 1; ch <= 14; ch++) {
+    channels.push({ channel: ch, frequencyMhz: ch === 14 ? 2484 : 2407 + ch * 5, disabled: ch === 14, noIr: false, radar: false, dfsState: null, cacMs: null });
+  }
+  for (const ch of [36, 40, 44, 48]) channels.push({ channel: ch, frequencyMhz: 5000 + ch * 5, disabled: false, noIr: false, radar: false, dfsState: null, cacMs: null });
+  for (const ch of [52, 56, 60, 64, 100, 104, 108, 112, 116, 120, 124, 128, 132, 136, 140]) {
+    const weather = ch >= 120 && ch <= 128;
+    channels.push({ channel: ch, frequencyMhz: 5000 + ch * 5, disabled: false, noIr: true, radar: true, dfsState: 'usable', cacMs: weather ? 600_000 : 60_000 });
+  }
+  channels.push({ channel: 144, frequencyMhz: 5720, disabled: true, noIr: false, radar: false, dfsState: null, cacMs: null });
+  for (const ch of [149, 153, 157, 161, 165]) channels.push({ channel: ch, frequencyMhz: 5000 + ch * 5, disabled: false, noIr: true, radar: false, dfsState: null, cacMs: null });
+  return { dfsOffload: profile === 'bcm43455', channelSwitch: true, maxConcurrentChannels: 1, country: 'TR', dfsRegion: 'DFS-ETSI', channels };
 }
 
 /**
@@ -49,9 +91,12 @@ export const MOCK_NETWORKS: MockNetworkDef[] = [
   { ssid: 'TP-Link_8A3F', bssid: '50:c7:bf:8a:3f:06', channel: 6, band: '2.4GHz', baseSignal: -82, security: 'wpa-wpa2-psk', password: 'tplink8a3f', behavior: 'dhcp_failure', subnet: '192.168.0' },
   { ssid: 'Workshop-Printer', bssid: 'ec:b1:d7:12:34:07', channel: 6, band: '2.4GHz', baseSignal: -66, security: 'open', behavior: 'no_internet', subnet: '192.168.223' },
   { ssid: 'Corporate-WLAN', bssid: '00:3a:98:ab:cd:08', channel: 44, band: '5GHz', baseSignal: -72, security: 'wpa2-enterprise', behavior: 'normal', subnet: '10.0.0' },
-  { ssid: 'Radar-Zone-5G', bssid: '34:97:f6:de:ad:09', channel: 100, band: '5GHz', baseSignal: -74, security: 'wpa2-psk', password: 'radar-zone', behavior: 'normal', subnet: '192.168.10' },
+  { ssid: 'Radar-Zone-5G', bssid: '34:97:f6:de:ad:09', channel: 124, band: '5GHz', baseSignal: -74, security: 'wpa2-psk', password: 'radar-zone', behavior: 'normal', subnet: '192.168.10' },
   { ssid: 'FarAway-AP', bssid: 'c0:25:e9:fa:12:0a', channel: 13, band: '2.4GHz', baseSignal: -90, security: 'wpa2-psk', password: 'faraway123', behavior: 'unreachable', subnet: '192.168.2' },
   { ssid: 'Rollback-Fail-Test', bssid: '06:aa:bb:cc:dd:0c', channel: 11, band: '2.4GHz', baseSignal: -71, security: 'wpa2-psk', password: 'never-matches-1', behavior: 'rollback_fault', subnet: '192.168.99' },
+  // Real-device cases from 1.1.1 testing: a DFS 5 GHz network and its 2.4 GHz sibling on the same modem.
+  { ssid: 'TURKSAT-KABLONET-5G-hRQy', bssid: 'c8:3a:35:4f:21:a7', channel: 100, band: '5GHz', baseSignal: -64, security: 'wpa2-psk', password: 'kablonet-5g', behavior: 'normal', subnet: '192.168.0' },
+  { ssid: 'TURKSAT-KABLONET-2.4G-hRQy', bssid: 'c8:3a:35:4f:21:a6', channel: 6, band: '2.4GHz', baseSignal: -58, security: 'wpa2-psk', password: 'kablonet-24', behavior: 'normal', subnet: '192.168.0', internetDelayMs: 7000 },
   // Real-device case from 1.1.0: authentication took 43 s, then DHCP needed time too.
   { ssid: 'Slow-Auth-AP', bssid: '0e:aa:bb:cc:dd:0d', channel: 13, band: '2.4GHz', baseSignal: -73, security: 'wpa2-psk', password: 'slow-auth-1', behavior: 'normal', subnet: '192.168.88', authDelayMs: 43_000, dhcpDelayMs: 20_000 },
   { ssid: 'Rascal-Hidden', hidden: true, bssid: '02:11:32:aa:bb:0b', channel: 3, band: '2.4GHz', baseSignal: -63, security: 'wpa2-psk', password: 'hidden-pass', behavior: 'normal', subnet: '192.168.77' },
@@ -139,6 +184,10 @@ export interface MockFaults {
   apIpMissingOnce: boolean;
   /** Every AP restart leaves ap0 without its IP address (persistent fault). */
   apIpMissingAlways: boolean;
+  /** Radar is detected during the next DFS Channel Availability Check. */
+  radarDuringCac: boolean;
+  /** Upstream Internet outage (the Wi-Fi link stays up). */
+  internetDown: boolean;
 }
 
 /** Persisted form of a guard transaction (mirrors /var/lib/rascal-helper/transaction). */
@@ -154,7 +203,10 @@ export class MockEnvironment {
   bootedAt = Date.now() - 3 * 86400_000 - 4 * 3600_000 - 17 * 60_000;
   /** In-memory supplicant network list (what `wpa_cli list_networks` would show). */
   wpaLive: MockWpaNetwork[] = [];
-  readonly faults: MockFaults = { failRestores: 0, apIpMissingOnce: false, apIpMissingAlways: false };
+  readonly faults: MockFaults = { failRestores: 0, apIpMissingOnce: false, apIpMissingAlways: false, radarDuringCac: false, internetDown: false };
+  radio: MockRadio = buildMockRadio('bcm43455');
+  /** What `hostapd_cli status` reports as state: ENABLED, DFS (CAC running) or DISABLED. */
+  hostapdState: 'ENABLED' | 'DFS' | 'DISABLED' = 'ENABLED';
   /** Number of simulated `systemctl restart rascal-ap` (to detect restart loops). */
   apRestarts = 0;
   /** Event order, used by tests to assert the sequence of radio operations. */
@@ -166,7 +218,9 @@ export class MockEnvironment {
     readonly speed: number,
     private readonly settings: SettingsRepository,
     readonly clock: Clock,
+    radioProfile: 'bcm43455' | 'no-dfs' = 'bcm43455',
   ) {
+    this.radio = buildMockRadio(radioProfile);
     const config = settings.get<ApConfig>('mock.ap.config') ?? DEFAULT_AP_CONFIG;
     this.ap = {
       config,
@@ -265,16 +319,45 @@ export class MockEnvironment {
     this.mark('ap:restart');
     this.apRestarts++;
     this.ap.state = 'restarting';
+    this.hostapdState = 'DISABLED';
     this.ap.ipAssigned = false;
     this.ap.dhcpActive = false;
     await this.delay(1800);
-    const decision = this.decideApChannel();
+    let decision = this.decideApChannel();
+    const decided = this.radio.channels.find((c) => c.channel === decision.channel && (decision.band === '5GHz') === c.frequencyMhz > 3000);
+    if (decided?.radar && decided.dfsState === 'unavailable') {
+      // Radar non-occupancy period: never retry the channel; keep local access on the default channel.
+      this.log('rascal-ap-setup', 'warn', `channel ${decision.channel} unavailable after radar detection — DFS fallback to channel ${this.ap.config.channel}`);
+      this.ap.channelOverride = null;
+      decision = { channel: this.ap.config.channel, band: this.ap.config.band, source: 'default' };
+      this.mark('ap:dfs-fallback');
+    }
     this.ap.runtimeChannel = decision.channel;
     this.ap.runtimeBand = decision.band;
     this.ap.hostapdChannel = decision.channel;
     this.ap.hostapdConfChannel = decision.channel;
     this.ap.channelSource = decision.source;
     this.log('rascal-ap-setup', 'info', `AP channel ${decision.channel} (${decision.band}) source=${decision.source}`);
+    // DFS: hostapd stays in state "DFS" (not broadcasting) for the full Channel Availability Check.
+    const rc = this.radio.channels.find((c) => c.channel === decision.channel && (decision.band === '5GHz') === c.frequencyMhz > 3000);
+    if (rc?.radar && rc.dfsState !== 'available') {
+      this.hostapdState = 'DFS';
+      this.log('hostapd', 'info', `${iface}: DFS-CAC-START freq=${rc.frequencyMhz} chan=${rc.channel} cac_time=${Math.round((rc.cacMs ?? 60_000) / 1000)}s`);
+      this.mark(`ap:cac:${rc.channel}`);
+      await this.delay(rc.cacMs ?? 60_000);
+      if (this.faults.radarDuringCac) {
+        this.faults.radarDuringCac = false;
+        rc.dfsState = 'unavailable';
+        this.hostapdState = 'DISABLED';
+        this.ap.state = 'error';
+        this.log('hostapd', 'error', `${iface}: DFS-RADAR-DETECTED freq=${rc.frequencyMhz} — channel unavailable (non-occupancy period)`);
+        this.mark(`ap:radar:${rc.channel}`);
+        return;
+      }
+      rc.dfsState = 'available';
+      this.log('hostapd', 'info', `${iface}: DFS-CAC-COMPLETED success=1 freq=${rc.frequencyMhz}`);
+    }
+    this.hostapdState = 'ENABLED';
     this.ap.state = 'active';
     this.ap.startedAt = Date.now();
     this.log('hostapd', 'info', `${iface}: AP-ENABLED`);

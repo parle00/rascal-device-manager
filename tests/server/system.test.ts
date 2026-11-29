@@ -49,7 +49,7 @@ describe('system & platform', () => {
 
   it('returns a combined dashboard summary', async () => {
     const d = (await li.agent.get('/api/dashboard/summary').expect(200)).body.data;
-    expect(Object.keys(d).sort()).toEqual(['accessPoint', 'info', 'resources', 'services', 'wifi']);
+    expect(Object.keys(d).sort()).toEqual(['accessPoint', 'info', 'resources', 'services', 'time', 'wifi']);
   });
 
   it('uses the standard error envelope for unknown routes and bad JSON', async () => {

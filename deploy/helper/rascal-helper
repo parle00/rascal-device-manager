@@ -56,8 +56,11 @@ managed_hostapd() {
 }
 
 restart_ap_and_verify() { # expected_channel (optional)
+  # DFS: hostapd stays in state DFS for the whole CAC; only AP-ENABLED counts as up.
+  local wait; wait="$(rascal_ap_start_wait)"
   systemctl restart "$AP_SERVICE"
-  if ! rascal_wait_ap_healthy 25 "${1:-}"; then
+  if ! rascal_wait_ap_healthy "$wait" "${1:-}"; then
+    if (( ${H_CAC:-0} )); then die "DFS channel availability check did not finish in ${wait}s (radar?) on channel ${1:-?}"; fi
     rascal_ap_recover || true
     rascal_wait_ap_healthy 10 "${1:-}" || die "AP not healthy after restart (${H_ISSUES% }; radio channel ${H_CHANNEL:-?}, expected ${1:-any})"
   fi
@@ -72,7 +75,7 @@ case "$cmd" in
   wifi-configure-network|wifi-select-network|wifi-enable-network|wifi-disable-network|wifi-remove-network|\
   wifi-set-priority|wifi-save-config|wifi-disconnect|wifi-reconnect|wifi-reconfigure|wifi-dhcp-renew|\
   wifi-flush-addr|wifi-restore-config|ap-restore|ap-update|ap-set-channel|ap-channel-clear|ap-recover|\
-  txn-begin|txn-end|service-restart|system-reboot|system-poweroff)
+  txn-begin|txn-end|service-restart|system-reboot|system-poweroff|time-sync)
     rascal_lock 90 || die "network is busy (another network change or the network guard holds the lock)"
     ;;
 esac
@@ -90,6 +93,7 @@ case "$cmd" in
     ;;
   ap-status)          hostapd_cli -i "$AP_IF" status ;;
   txn-status)
+    rascal_txn_publish  # (re)creates the world-readable status file used by the panel
     if rascal_txn_read; then
       printf 'KIND=%s\nID=%s\nBOOT_ID=%s\nDEADLINE_MONO=%s\nREMAINING=%s\nFROM_PREVIOUS_BOOT=%s\nWIFI_BACKUP=%s\nAP_BACKUP=%s\nPREV_CHANNEL=%s\nPREV_HW_MODE=%s\nATTEMPTS=%s\n' \
         "$TXN_KIND" "$TXN_ID" "$TXN_BOOT_ID" "$TXN_DEADLINE" "$TXN_REMAINING" "$TXN_FROM_PREVIOUS_BOOT" "${TXN_WIFI_BACKUP:--}" "${TXN_AP_BACKUP:--}" "${TXN_PREV_CHANNEL:--}" "${TXN_PREV_HW_MODE:--}" "$TXN_ATTEMPTS"
@@ -179,6 +183,7 @@ case "$cmd" in
     [[ "$ssid_hex" =~ ^([0-9a-f]{2}){1,32}$ ]] || die "invalid ssid"
     [[ "$security" =~ ^(open|wpa2-psk|wpa2-wpa3|wpa3-sae)$ ]] || die "invalid security"
     rascal_valid_channel "$channel" "$hw_mode" || die "invalid channel/hw_mode"
+    rascal_ap_channel_allowed "$channel" "$hw_mode" || die "channel $channel not allowed for the AP: $AP_DENY_REASON"
     read_secret
     if [[ "$SECRET" == "-" || -z "$SECRET" ]]; then
       SECRET="$(rascal_get_kv "$HOSTAPD_CONF" wpa_passphrase)"
@@ -215,7 +220,9 @@ case "$cmd" in
     rascal_need_changes; managed_hostapd
     channel="${1:-}"; hw_mode="${2:-}"; ttl="${3:-0}"
     rascal_valid_channel "$channel" "$hw_mode" || die "invalid channel/hw_mode"
-    is_int "$ttl" && (( ttl <= 3600 )) || die "invalid ttl"
+    # Hardware + regulatory check (DFS: radar detection offload, DFS state, CAC limit, country code).
+    rascal_ap_channel_allowed "$channel" "$hw_mode" || { echo "reason=$AP_DENY_REASON"; die "channel $channel not allowed for the AP: $AP_DENY_REASON"; }
+    is_int "$ttl" && (( ttl <= 7200 )) || die "invalid ttl"
     # Explicit request: the override makes rascal-ap-setup.sh use this channel instead of
     # deriving one from wlan0 (which is disconnected during a switch) or the default.
     (( ttl > 0 )) && rascal_override_write "$channel" "$hw_mode" "$ttl"
@@ -225,8 +232,9 @@ case "$cmd" in
       rascal_log "ap-set-channel $channel: radio already on this channel, no restart"
       exit 0
     fi
-    # Optional, same band only: hostapd CSA; falls back to the proven restart.
-    if rascal_try_csa "$channel" "$hw_mode" && rascal_wait_ap_healthy 10 "$channel"; then exit 0; fi
+    # Optional, same band, non-DFS target only: hostapd CSA; falls back to the proven restart.
+    if (( $(rascal_cac_seconds "$channel" "$hw_mode") == 0 )) && ! { rascal_channel_info "$channel" "$hw_mode" && (( CI_RADAR )); } \
+       && rascal_try_csa "$channel" "$hw_mode" && rascal_wait_ap_healthy 10 "$channel"; then exit 0; fi
     restart_ap_and_verify "$channel"
     ;;
   ap-channel-clear)   rascal_override_clear ;;
@@ -264,6 +272,7 @@ case "$cmd" in
     [[ "${1:-}" == "$AP_SERVICE" || "${1:-}" == "$DHCP_SERVICE" || "${1:-}" == "$WIFI_SERVICE" ]] || die "unit not allowed"
     systemctl restart "$1"
     ;;
+  time-sync)       rascal_need_changes; rascal_time_sync "panel" ;;
   system-reboot)   rascal_need_changes; systemctl reboot ;;
   system-poweroff) rascal_need_changes; systemctl poweroff ;;
 

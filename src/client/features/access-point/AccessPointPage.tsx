@@ -5,6 +5,7 @@ import type { AccessPointConfigDto, AccessPointConfigUpdateRequest, ApBand, ApSe
 import { AP_CHANNELS_24, AP_CHANNELS_5, channelToFrequency, ipToInt, isValidIPv4, isValidSsid, isValidSubnetMask, isValidWpaPassphrase, sameSubnet } from '@shared/network';
 import { isTerminal, useApConfig, useApStatus, useOperation, useUpdateApConfig } from '@/hooks/queries';
 import { useOperationTracker } from '@/features/operations/OperationTracker';
+import { RadioCapabilitiesCard } from './RadioCapabilitiesCard';
 import { ApiError, errorMessage } from '@/lib/api';
 import { formatDuration } from '@/lib/format';
 import { SECURITY_LABEL } from '@/lib/labels';
@@ -298,6 +299,8 @@ export function AccessPointPage() {
           </CardBody>
         </Card>
       </div>
+
+      <RadioCapabilitiesCard />
 
       <ConfirmDialog
         open={confirmOpen}

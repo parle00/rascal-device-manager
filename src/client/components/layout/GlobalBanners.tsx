@@ -27,7 +27,7 @@ export function ConnectionLostBanner() {
 
 /** Shown on every page while an AP change awaits confirmation (auto-rollback countdown). */
 export function PendingApChangeBanner() {
-  const { data, dataUpdatedAt } = useApStatus(5000);
+  const { data, dataUpdatedAt } = useApStatus();
   const confirm = useConfirmAp();
   const revert = useRevertAp();
   const toast = useToast();

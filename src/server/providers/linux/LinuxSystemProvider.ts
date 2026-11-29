@@ -5,8 +5,8 @@ import type { AppConfig } from '../../config/env';
 import type { ICommandRunner } from '../../utils/commandRunner';
 import { Errors } from '../../utils/errors';
 import type { Logger } from '../../utils/logger';
-import type { ISystemProvider, LogQuery, ProviderSystemInfo } from '../interfaces';
-import { cpuUsageBetween, parseJournalJson, parseMeminfo, parseProcStat, parseSystemctlShow, type CpuTimes } from './parsers';
+import type { ISystemProvider, LogQuery, ProviderSystemInfo, ProviderTimeStatus, TimeSyncResult } from '../interfaces';
+import { cpuUsageBetween, parseChronyTracking, parseJournalJson, parseKeyValue, parseMeminfo, parseProcStat, parseSystemctlShow, type CpuTimes } from './parsers';
 
 const LEVEL_ORDER = { debug: 0, info: 1, warn: 2, error: 3 } as const;
 
@@ -123,6 +123,41 @@ export class LinuxSystemProvider implements ISystemProvider {
         return { name: svc.name, displayName: svc.displayName, description: parsed.description ?? svc.name, state: parsed.state, subState: parsed.subState, enabled: parsed.enabled, since: parsed.since, critical: svc.critical };
       }),
     );
+  }
+
+  /** Read-only, no root: timedatectl + chronyc tracking/sources + systemctl. */
+  async getTimeStatus(): Promise<ProviderTimeStatus> {
+    const [td, tracking, sources, chronyActive] = await Promise.all([
+      this.runner.run('/usr/bin/timedatectl', ['show'], { check: false }),
+      this.runner.run('/usr/bin/chronyc', ['-n', 'tracking'], { check: false, timeoutMs: 5000 }).catch(() => null),
+      this.runner.run('/usr/bin/chronyc', ['-n', '-c', 'sources'], { check: false, timeoutMs: 5000 }).catch(() => null),
+      this.runner.run('/usr/bin/systemctl', ['is-active', 'chrony.service'], { check: false }),
+    ]);
+    const kv = parseKeyValue(td.stdout);
+    const installed = !!tracking && tracking.exitCode === 0;
+    const tr = installed ? parseChronyTracking(tracking!.stdout) : { stratum: null, leapStatus: null, refTime: null };
+    const active = chronyActive.stdout.trim();
+    return {
+      timezone: kv.Timezone || null,
+      ntpService: !installed && active !== 'active' ? 'not-installed' : active === 'active' ? 'active' : active ? 'inactive' : 'unknown',
+      synchronized: kv.NTPSynchronized === 'yes',
+      chrony: {
+        installed,
+        stratum: tr.stratum,
+        leapStatus: tr.leapStatus,
+        sources: sources && sources.exitCode === 0 ? sources.stdout.split('\n').filter((l) => l.trim()).length : null,
+      },
+      refTime: tr.refTime,
+    };
+  }
+
+  /** Delegates to the helper (root): online → refresh → burst; restart only if needed, rate-limited. */
+  async syncTime(reason: string): Promise<TimeSyncResult> {
+    if (!this.config.linux.allowSystemChanges) return { result: 'failed', synchronized: false, detail: 'system changes disabled' };
+    const res = await this.runner.helper('time-sync', [], { check: false, timeoutMs: 60_000 });
+    const kv = parseKeyValue(res.stdout);
+    this.logger.info('time sync attempt', { reason, result: kv.result ?? `exit ${res.exitCode}` });
+    return { result: kv.result ?? 'failed', synchronized: kv.synchronized === 'yes', detail: kv.detail ?? res.stderr.trim().slice(0, 200) };
   }
 
   logSources(): string[] {

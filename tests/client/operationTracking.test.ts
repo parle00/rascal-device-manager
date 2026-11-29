@@ -48,7 +48,7 @@ const op = (over: Partial<OperationDto> = {}): OperationDto => ({
 describe('operation recovery after a page reload', () => {
   it('persists the followed operation id and restores it in a new page', () => {
     const storage = new MemoryStorage();
-    saveTrackedOperation({ id: ID, type: 'wifi.connect', label: 'Lab-IoT', savedAt: 1 }, storage);
+    saveTrackedOperation({ id: ID, type: 'wifi.connect', label: 'Lab-IoT', savedAt: Date.now() }, storage);
     // "reload": a fresh module state only has storage
     const restored = loadTrackedOperation(storage);
     expect(restored).toMatchObject({ id: ID, type: 'wifi.connect', label: 'Lab-IoT' });
@@ -135,5 +135,55 @@ describe('countdowns from server-computed remaining time', () => {
     expect(secondsLeft(120, receivedAt, receivedAt + 30_500)).toBe(90);
     expect(secondsLeft(120, receivedAt, receivedAt + 500_000)).toBe(0);
     expect(secondsLeft(null, receivedAt, receivedAt)).toBe(0);
+  });
+});
+
+describe('1.1.2: busy state, 409 handling, cleanup, request timeouts', () => {
+  const lock = (held: boolean, operationId: string | null, receivedAt: number) => ({ held, operationId, receivedAt });
+
+  it('enables Connect as soon as the backend holds no lock (finished operations never block)', async () => {
+    const { computeBusy } = await import('../../src/client/lib/operationTracking');
+    const now = 100_000;
+    expect(computeBusy({ lock: lock(false, null, now), nowMs: now, view: 'finished', guardPending: false })).toBe(false);
+    expect(computeBusy({ lock: lock(true, ID, now), nowMs: now, view: 'idle', guardPending: false })).toBe(true);
+    // Stale lock data (e.g. from before a mobile-data detour) does not keep the button disabled.
+    expect(computeBusy({ lock: lock(true, ID, now - 60_000), nowMs: now, view: 'idle', guardPending: false })).toBe(false);
+    expect(computeBusy({ lock: null, nowMs: now, view: 'idle', guardPending: false })).toBe(false);
+    // Unknown while the device is unreachable, and the safety lock after a failed rollback.
+    expect(computeBusy({ lock: lock(false, null, now), nowMs: now, view: 'reconnecting', guardPending: false })).toBe(true);
+    expect(computeBusy({ lock: lock(false, null, now), nowMs: now, view: 'idle', guardPending: true })).toBe(true);
+  });
+
+  it('after 409 follows the operation holding the lock, or allows a retry when none does', async () => {
+    const { resolveAfterConflict } = await import('../../src/client/lib/operationTracking');
+    const conflict = new ApiError(409, 'OPERATION_IN_PROGRESS', 'busy', { operationId: null });
+    expect(resolveAfterConflict(new ApiError(409, 'OPERATION_IN_PROGRESS', 'busy', { operationId: ID }), null)).toEqual({ follow: ID });
+    expect(resolveAfterConflict(conflict, { held: true, operationId: ID })).toEqual({ follow: ID });
+    expect(resolveAfterConflict(conflict, { held: false, operationId: null })).toEqual({ retry: true });
+    expect(resolveAfterConflict(conflict, null)).toEqual({ wait: true });
+  });
+
+  it('removes stale stored operations', async () => {
+    const storage = new MemoryStorage();
+    saveTrackedOperation({ id: ID, type: 'wifi.connect', label: 'x', savedAt: Date.now() - 7 * 3600_000 }, storage);
+    expect(loadTrackedOperation(storage)).toBeNull();
+    expect(storage.getItem('rdm-active-operation')).toBeNull();
+  });
+
+  it('times out hanging requests (phone on mobile data) and reports the device as unreachable', async () => {
+    vi.useFakeTimers();
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = vi.fn((_url: string, init: RequestInit) => new Promise((_, reject) => init.signal!.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError'))))) as never;
+    try {
+      const p = api.get('/wifi/status').catch((e: unknown) => e);
+      await vi.advanceTimersByTimeAsync(8100);
+      const err = await p;
+      expect(err).toMatchObject({ code: 'NETWORK_ERROR' });
+      expect(connectionStore.get()).toBe(true);
+    } finally {
+      globalThis.fetch = realFetch;
+      connectionStore.set(false);
+      vi.useRealTimers();
+    }
   });
 });

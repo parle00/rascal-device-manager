@@ -67,25 +67,40 @@ export const onAuthError = (handler: (code: ErrorCode) => void) => {
 
 // ---------------------------------------------------------------------------
 
+/**
+ * Every request has a timeout. Without one, a phone that switched to mobile data kept requests to
+ * 192.168.1.1 hanging until the OS gave up (minutes); TanStack Query never started a new fetch
+ * meanwhile and the UI froze on the last known state ("Another network operation is in progress").
+ */
+export const REQUEST_TIMEOUT_MS = { read: 8000, write: 20_000 };
+
 async function request<T>(method: string, url: string, body?: unknown, signal?: AbortSignal): Promise<T> {
   const headers: Record<string, string> = { Accept: 'application/json' };
   if (body !== undefined) headers['Content-Type'] = 'application/json';
   if (method !== 'GET' && csrfToken) headers[CSRF_HEADER] = csrfToken;
 
   let res: Response;
+  const timeout = new AbortController();
+  const timer = setTimeout(() => timeout.abort(), method === 'GET' ? REQUEST_TIMEOUT_MS.read : REQUEST_TIMEOUT_MS.write);
+  const onAbort = () => timeout.abort();
+  signal?.addEventListener('abort', onAbort, { once: true });
   try {
     res = await fetch(`/api${url}`, {
       method,
       headers,
       body: body === undefined ? undefined : JSON.stringify(body),
       credentials: 'same-origin',
-      signal,
+      signal: timeout.signal,
     });
   } catch (err) {
-    if ((err as Error).name === 'AbortError') throw err;
+    // Aborted by the caller (React Query cancelled the query): not a connectivity problem.
+    if (signal?.aborted) throw err;
     // The device may be briefly unreachable (e.g. AP channel change). Surface it globally.
     connectionStore.set(true);
     throw new ApiError(0, 'NETWORK_ERROR', 'The device is not reachable. Check that you are still connected to its Wi-Fi.');
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', onAbort);
   }
   connectionStore.set(false);
 

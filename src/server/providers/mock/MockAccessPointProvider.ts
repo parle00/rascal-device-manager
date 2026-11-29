@@ -1,4 +1,5 @@
-import type { ApBand, ApCapabilitiesDto, ApHealthDto, ConnectedClientDto } from '@shared/types';
+import type { ApBand, ApCapabilitiesDto, ApHealthDto, ConnectedClientDto, RadioCapabilitiesDto } from '@shared/types';
+import { buildChannels } from '../../services/channelPolicy';
 import { ipToInt, intToIp, channelToFrequency } from '@shared/network';
 import type { ApConfig } from '../../models';
 import { randomToken } from '../../utils/crypto';
@@ -13,8 +14,27 @@ export class MockAccessPointProvider implements IAccessPointProvider {
   constructor(
     readonly env: MockEnvironment,
     interfaceName: string,
+    private readonly radioOptions: { dfsMaxCacSeconds: number; mode: 'shared' | 'dual' } = { dfsMaxCacSeconds: 120, mode: 'shared' },
   ) {
     this.interfaceName = interfaceName;
+  }
+
+  async getRadioCapabilities(): Promise<RadioCapabilitiesDto> {
+    const r = this.env.radio;
+    const base = { dfsOffload: r.dfsOffload, country: r.country, dfsMaxCacSeconds: this.radioOptions.dfsMaxCacSeconds };
+    return {
+      phy: 'phy0',
+      country: r.country,
+      dfsRegion: r.dfsRegion,
+      dfsOffload: r.dfsOffload,
+      channelSwitch: r.channelSwitch,
+      maxConcurrentChannels: this.radioOptions.mode === 'dual' ? 2 : r.maxConcurrentChannels,
+      mode: this.radioOptions.mode,
+      dfsMaxCacSeconds: this.radioOptions.dfsMaxCacSeconds,
+      channels: buildChannels(r.channels.map((c) => ({ ...c })), base),
+      detectedAt: nowIso(),
+      source: 'mock',
+    };
   }
 
   async initialize(): Promise<void> {}
@@ -46,11 +66,14 @@ export class MockAccessPointProvider implements IAccessPointProvider {
   async getHealth(): Promise<ApHealthDto> {
     const ap = this.env.ap;
     const serviceActive = ap.state === 'active' || ap.state === 'restarting';
-    const broadcasting = ap.state === 'active';
+    // Only AP-ENABLED counts: during a DFS CAC hostapd runs but must not transmit yet.
+    const broadcasting = ap.state === 'active' && this.env.hostapdState === 'ENABLED';
+    const cac = this.env.hostapdState === 'DFS';
     const issues: string[] = [];
     const warnings: string[] = [];
     if (!serviceActive) issues.push('AP service is not active');
-    if (!broadcasting) issues.push('hostapd is not broadcasting');
+    if (cac) issues.push(`DFS channel availability check in progress on channel ${ap.runtimeChannel}`);
+    else if (!broadcasting) issues.push(ap.state === 'error' && this.env.hostapdState === 'DISABLED' ? 'hostapd is disabled (radar detected / DFS failure)' : 'hostapd is not broadcasting');
     if (!ap.ipAssigned) issues.push(`${this.interfaceName} has no ${ap.config.ipAddress} address`);
     if (!ap.dhcpActive) issues.push('DHCP service is not active');
     if (broadcasting && ap.hostapdConfChannel !== ap.runtimeChannel) {
@@ -62,7 +85,7 @@ export class MockAccessPointProvider implements IAccessPointProvider {
     const healthy = issues.length === 0;
     const drift = broadcasting && ap.hostapdConfChannel !== ap.runtimeChannel;
     return {
-      state: ap.state === 'restarting' ? 'recovering' : !healthy ? 'unhealthy' : drift ? 'degraded' : 'healthy',
+      state: ap.state === 'restarting' || cac ? 'recovering' : !healthy ? 'unhealthy' : drift ? 'degraded' : 'healthy',
       healthy,
       serviceActive,
       broadcasting,

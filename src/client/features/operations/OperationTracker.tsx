@@ -1,17 +1,18 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import type { OperationDto, OperationType } from '@shared/types';
-import { api, ApiError } from '@/lib/api';
+import type { OperationDto, OperationType, WifiStatusDto } from '@shared/types';
+import { api, ApiError, connectionStore } from '@/lib/api';
 import { useConnectionLost } from '@/hooks/useConnectionLost';
 import { useNow } from '@/hooks/useNow';
-import { connectionStore } from '@/lib/api';
+import { pollingMode } from '@/lib/pollingMode';
+import { qk } from '@/hooks/queries';
 import {
-  NETWORK_OPERATION_TYPES,
   clearTrackedOperation,
+  computeBusy,
   isTerminalStatus,
   loadTrackedOperation,
   pollIntervalMs,
-  resolveOperationToTrack,
+  resolveAfterConflict,
   saveTrackedOperation,
   trackerView,
   type TrackerView,
@@ -24,11 +25,12 @@ interface TrackerContextValue {
   op: OperationDto | undefined;
   view: TrackerView;
   lostForMs: number;
-  /** A network operation is running (or an AP change awaits confirmation): block new ones. */
+  /** Network actions must be disabled (backend lock held, guard recovery pending, or unknown). */
   busy: boolean;
   track: (id: string, type: OperationType, label?: string) => void;
   dismiss: () => void;
-  /** Number of mounted inline views (dialogs) showing the tracked operation. */
+  /** After HTTP 409: re-read the backend lock, then follow its operation or allow a retry. */
+  handleConflict: (err: unknown, type: OperationType, label?: string) => Promise<{ decision: 'follow' | 'retry' | 'wait'; id: string | null }>;
   registerInlineView: () => () => void;
   inlineViews: number;
 }
@@ -36,8 +38,9 @@ interface TrackerContextValue {
 const TrackerContext = createContext<TrackerContextValue | null>(null);
 
 /**
- * Follows one network operation across dialogs, page reloads and temporary loss of the device's
- * Wi-Fi. The backend is the source of truth; the browser only remembers the operation id.
+ * Follows one network operation across dialogs, page reloads, mobile-data detours and temporary
+ * loss of the device's Wi-Fi. The backend is the single source of truth: the browser only keeps
+ * the operation id, and "busy" comes from the backend's network lock — never from cached state.
  */
 export function OperationTrackerProvider({ children }: { children: ReactNode }) {
   const qc = useQueryClient();
@@ -47,36 +50,46 @@ export function OperationTrackerProvider({ children }: { children: ReactNode }) 
   const [inlineViews, setInlineViews] = useState(0);
   const resolvedOnce = useRef(false);
   const lostForMs = lost ? connectionStore.lostForMs() : 0;
-  void now; // re-render every second while unreachable so lostForMs advances
 
-  const active = useQuery({
-    queryKey: ['operations', 'active'],
-    queryFn: () => api.get<OperationDto[]>('/operations?active=true'),
-    refetchInterval: 4000,
+  // Backend lock + guard state (shared cache key with the Wi-Fi screens).
+  const status = useQuery({
+    queryKey: qk.wifiStatus,
+    queryFn: () => api.get<WifiStatusDto>('/wifi/status'),
+    refetchInterval: () => pollingMode.pick(2000, 10_000),
   });
 
   const opQuery = useQuery({
     queryKey: ['operation', tracked?.id ?? 'none'],
     queryFn: () => api.get<OperationDto>(`/operations/${tracked!.id}`),
     enabled: !!tracked,
-    // Network errors are expected while the AP restarts: keep retrying, gently.
     retry: (count, err) => !(err instanceof ApiError && err.status === 404) && count < 1_000_000,
     retryDelay: (attempt) => Math.min(5000, 1000 * 2 ** Math.min(attempt, 3)),
     refetchInterval: (q) => {
-      const op = q.state.data;
-      const view = trackerView({ trackedId: tracked?.id ?? null, op, connectionLost: connectionStore.get(), lostForMs: connectionStore.lostForMs() });
+      const view = trackerView({ trackedId: tracked?.id ?? null, op: q.state.data, connectionLost: connectionStore.get(), lostForMs: connectionStore.lostForMs() });
       return pollIntervalMs(view, connectionStore.lostForMs());
     },
   });
 
-  // Back online: poll immediately instead of waiting for the next backoff step.
+  // Device reachable again / tab visible / browser online: re-read the real state immediately.
   useEffect(() => {
-    const onOnline = () => void qc.refetchQueries({ type: 'active' });
-    window.addEventListener('online', onOnline);
-    return () => window.removeEventListener('online', onOnline);
+    let wasLost = connectionStore.get();
+    const refetchAll = () => void qc.refetchQueries({ type: 'active' });
+    const unsub = connectionStore.subscribe(() => {
+      const isLost = connectionStore.get();
+      if (wasLost && !isLost) refetchAll();
+      wasLost = isLost;
+    });
+    const onVisible = () => document.visibilityState === 'visible' && refetchAll();
+    window.addEventListener('online', refetchAll);
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      unsub();
+      window.removeEventListener('online', refetchAll);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
   }, [qc]);
 
-  // Restore after a page reload: stored id first, otherwise an active network operation.
+  // Restore after a reload: stored id first; otherwise the operation holding the backend lock.
   useEffect(() => {
     if (resolvedOnce.current || tracked) return;
     const stored = loadTrackedOperation();
@@ -85,13 +98,12 @@ export function OperationTrackerProvider({ children }: { children: ReactNode }) 
       setTracked({ id: stored.id, type: stored.type, label: stored.label });
       return;
     }
-    if (!active.data) return;
+    const lock = status.data?.networkLock;
+    if (!lock) return;
     resolvedOnce.current = true;
-    const pick = resolveOperationToTrack(null, active.data);
-    if (pick) setTracked({ id: pick.id, type: pick.type, label: '' });
-  }, [active.data, tracked]);
+    if (lock.held && lock.operationId) setTracked({ id: lock.operationId, type: 'wifi.connect', label: '' });
+  }, [status.data, tracked]);
 
-  // The operation vanished (pruned) → stop following it.
   useEffect(() => {
     if (opQuery.error instanceof ApiError && opQuery.error.status === 404) {
       clearTrackedOperation();
@@ -99,7 +111,6 @@ export function OperationTrackerProvider({ children }: { children: ReactNode }) 
     }
   }, [opQuery.error]);
 
-  // Finished: stop persisting it and refresh everything that depends on network state.
   const finishedId = useRef<string | null>(null);
   useEffect(() => {
     const op = opQuery.data;
@@ -109,7 +120,6 @@ export function OperationTrackerProvider({ children }: { children: ReactNode }) 
     void qc.invalidateQueries({ queryKey: ['wifi'] });
     void qc.invalidateQueries({ queryKey: ['ap'] });
     void qc.invalidateQueries({ queryKey: ['dashboard'] });
-    void qc.invalidateQueries({ queryKey: ['operations', 'active'] });
   }, [opQuery.data, qc]);
 
   const track = useCallback((id: string, type: OperationType, label = '') => {
@@ -123,6 +133,19 @@ export function OperationTrackerProvider({ children }: { children: ReactNode }) 
     setTracked(null);
   }, []);
 
+  const handleConflict = useCallback(
+    async (err: unknown, type: OperationType, label = '') => {
+      const fresh = await qc.fetchQuery({ queryKey: qk.wifiStatus, queryFn: () => api.get<WifiStatusDto>('/wifi/status'), staleTime: 0 }).catch(() => null);
+      const decision = resolveAfterConflict(err, fresh?.networkLock ?? null);
+      if ('follow' in decision) {
+        track(decision.follow, type, label);
+        return { decision: 'follow' as const, id: decision.follow };
+      }
+      return { decision: 'retry' in decision ? ('retry' as const) : ('wait' as const), id: null };
+    },
+    [qc, track],
+  );
+
   const registerInlineView = useCallback(() => {
     setInlineViews((n) => n + 1);
     return () => setInlineViews((n) => n - 1);
@@ -130,8 +153,12 @@ export function OperationTrackerProvider({ children }: { children: ReactNode }) 
 
   const op = tracked && opQuery.data?.id === tracked.id ? opQuery.data : undefined;
   const view = trackerView({ trackedId: tracked?.id ?? null, op, connectionLost: lost, lostForMs });
-  const backendBusy = (active.data ?? []).some((o) => NETWORK_OPERATION_TYPES.includes(o.type) && (o.status === 'running' || o.status === 'awaiting_confirmation'));
-  const busy = backendBusy || view === 'starting' || view === 'running' || view === 'reconnecting' || view === 'stalled';
+  const lock = status.data && !status.isError ? { held: status.data.networkLock.held, operationId: status.data.networkLock.operationId, receivedAt: status.dataUpdatedAt } : null;
+  const busy = computeBusy({ lock, nowMs: now, view, guardPending: !!status.data?.networkGuard.pending && !status.isError });
+
+  useEffect(() => {
+    pollingMode.set(busy || view === 'running' || view === 'starting' || view === 'reconnecting');
+  }, [busy, view]);
 
   const value = useMemo<TrackerContextValue>(
     () => ({
@@ -144,10 +171,11 @@ export function OperationTrackerProvider({ children }: { children: ReactNode }) 
       busy,
       track,
       dismiss,
+      handleConflict,
       registerInlineView,
       inlineViews,
     }),
-    [tracked, op, view, lostForMs, busy, track, dismiss, registerInlineView, inlineViews],
+    [tracked, op, view, lostForMs, busy, track, dismiss, handleConflict, registerInlineView, inlineViews],
   );
   return <TrackerContext.Provider value={value}>{children}</TrackerContext.Provider>;
 }
@@ -158,7 +186,6 @@ export function useOperationTracker(): TrackerContextValue {
   return ctx;
 }
 
-/** Mount in a dialog that renders the tracked operation itself (hides the floating panel). */
 export function useInlineOperationView(enabled: boolean): void {
   const { registerInlineView } = useOperationTracker();
   useEffect(() => (enabled ? registerInlineView() : undefined), [enabled, registerInlineView]);

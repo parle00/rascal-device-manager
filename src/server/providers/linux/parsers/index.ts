@@ -399,3 +399,115 @@ export function parseGuardTxn(output: string): GuardTxnRecord | null {
     attempts: Number(kv.ATTEMPTS ?? 0),
   };
 }
+
+// ---------------------------------------------------------------------------
+// Radio capabilities: iw phy / iw list, iw reg get, ip route get
+// ---------------------------------------------------------------------------
+
+export interface PhyChannel {
+  channel: number;
+  frequencyMhz: number;
+  disabled: boolean;
+  noIr: boolean;
+  radar: boolean;
+  dfsState: 'usable' | 'available' | 'unavailable' | null;
+  cacMs: number | null;
+}
+
+export interface PhyInfo {
+  phy: string | null;
+  channels: PhyChannel[];
+  dfsOffload: boolean;
+  channelSwitch: boolean;
+  /** Highest "#channels <= N" among interface combinations that allow AP and managed together. */
+  maxConcurrentChannels: number;
+}
+
+/**
+ * Parses `iw phy <phy> info` (same format as `iw list`). Frequency lines look like:
+ *   * 5500.0 MHz [100] (20.0 dBm) (radar detection)
+ *     DFS state: usable (for 1234 sec)
+ *     DFS CAC time: 60000 ms
+ *   * 5720 MHz [144] (disabled)
+ *   * 5745 MHz [149] (14.0 dBm) (no IR)
+ */
+export function parseIwPhy(output: string): PhyInfo {
+  const channels: PhyChannel[] = [];
+  let current: PhyChannel | null = null;
+  for (const raw of output.split('\n')) {
+    const f = raw.match(/^\s*\*\s+(\d+(?:\.\d+)?) MHz \[(\d+)\](.*)$/);
+    if (f) {
+      const rest = f[3]!.toLowerCase();
+      current = {
+        frequencyMhz: Math.round(Number(f[1])),
+        channel: Number(f[2]),
+        disabled: rest.includes('(disabled)'),
+        noIr: rest.includes('no ir') || rest.includes('passive scan') || rest.includes('no ibss'),
+        radar: rest.includes('radar detection'),
+        dfsState: null,
+        cacMs: null,
+      };
+      channels.push(current);
+      continue;
+    }
+    if (!current) continue;
+    const state = raw.match(/^\s*DFS state:\s*(usable|available|unavailable)/i);
+    if (state) {
+      current.dfsState = state[1]!.toLowerCase() as PhyChannel['dfsState'];
+      continue;
+    }
+    const cac = raw.match(/^\s*DFS CAC time:\s*(\d+)\s*ms/i);
+    if (cac) {
+      current.cacMs = Number(cac[1]);
+      continue;
+    }
+    // A non-indented or differently formatted line ends the per-frequency details.
+    if (!/^\s{3,}/.test(raw)) current = null;
+  }
+
+  let maxChannels = 1;
+  for (const m of output.matchAll(/^\s*\*\s*(.+#channels\s*<=\s*(\d+).*)$/gm)) {
+    const combo = m[1]!;
+    if (/managed/.test(combo) && /\bAP\b/.test(combo)) maxChannels = Math.max(maxChannels, Number(m[2]));
+  }
+  // Dedupe channels (iw lists every band; keep the first occurrence of each frequency).
+  const seen = new Set<number>();
+  return {
+    phy: output.match(/^Wiphy\s+(\S+)/m)?.[1] ?? null,
+    channels: channels.filter((c) => (seen.has(c.frequencyMhz) ? false : (seen.add(c.frequencyMhz), true))),
+    dfsOffload: /\bDFS_OFFLOAD\b/.test(output),
+    channelSwitch: /^\s*\*\s*channel_switch\s*$/m.test(output) || /Device supports channel switch/i.test(output),
+    maxConcurrentChannels: maxChannels,
+  };
+}
+
+/** Parses `iw reg get`: "country TR: DFS-ETSI" (first, i.e. global, entry). */
+export function parseIwReg(output: string): { country: string | null; dfsRegion: string | null } {
+  const m = output.match(/^country\s+([A-Z0-9]{2}):\s*(DFS-[A-Z]+|DFS-UNSET)?/m);
+  return { country: m?.[1] ?? null, dfsRegion: m?.[2] ?? null };
+}
+
+/** `iw dev <if> info` → "wiphy 0" → "phy0". */
+export function parseWiphy(output: string): string | null {
+  const m = output.match(/^\s*wiphy\s+(\d+)/m);
+  return m ? `phy${m[1]}` : null;
+}
+
+/** `ip -j route get <ip> from <src>` → outgoing device. */
+export function parseRouteGetDev(output: string): string | null {
+  try {
+    const routes = JSON.parse(output) as { dev?: string }[];
+    return routes[0]?.dev ?? null;
+  } catch {
+    return output.match(/\bdev\s+(\S+)/)?.[1] ?? null;
+  }
+}
+
+/** chronyc -n tracking */
+export function parseChronyTracking(output: string): { stratum: number | null; leapStatus: string | null; refTime: string | null } {
+  const stratum = output.match(/^Stratum\s*:\s*(\d+)/m)?.[1];
+  const leap = output.match(/^Leap status\s*:\s*(.+)$/m)?.[1]?.trim() ?? null;
+  const ref = output.match(/^Ref time \(UTC\)\s*:\s*(.+)$/m)?.[1]?.trim() ?? null;
+  const refDate = ref && !Number.isNaN(Date.parse(`${ref} UTC`)) && !ref.startsWith('Thu Jan 01 00:00:00 1970') ? new Date(`${ref} UTC`).toISOString() : null;
+  return { stratum: stratum !== undefined ? Number(stratum) : null, leapStatus: leap, refTime: refDate };
+}

@@ -14,6 +14,9 @@ export const STORAGE_KEY = 'rdm-active-operation';
 export const STALL_AFTER_MS = 5 * 60_000;
 export const NETWORK_OPERATION_TYPES: OperationType[] = ['wifi.connect', 'wifi.disconnect', 'ap.config'];
 
+/** A stored operation id older than this is ignored and removed (the device has long finished it). */
+export const STORED_OPERATION_MAX_AGE_MS = 6 * 3600_000;
+
 export interface StoredOperation {
   id: string;
   type: OperationType;
@@ -52,8 +55,16 @@ export function loadTrackedOperation(s?: KeyValueStorage): StoredOperation | nul
     const raw = storage(s)?.getItem(STORAGE_KEY);
     if (!raw) return null;
     const v = JSON.parse(raw) as Partial<StoredOperation>;
-    if (typeof v.id !== 'string' || !UUID.test(v.id) || typeof v.type !== 'string') return null;
-    return { id: v.id, type: v.type as OperationType, label: String(v.label ?? ''), savedAt: Number(v.savedAt) || 0 };
+    if (typeof v.id !== 'string' || !UUID.test(v.id) || typeof v.type !== 'string') {
+      clearTrackedOperation(s);
+      return null;
+    }
+    const savedAt = Number(v.savedAt) || 0;
+    if (Date.now() - savedAt > STORED_OPERATION_MAX_AGE_MS) {
+      clearTrackedOperation(s);
+      return null;
+    }
+    return { id: v.id, type: v.type as OperationType, label: String(v.label ?? ''), savedAt };
   } catch {
     return null;
   }
@@ -78,6 +89,38 @@ export function resolveOperationToTrack(stored: StoredOperation | null, activeOp
   if (stored) return { id: stored.id, type: stored.type };
   const active = activeOps.find((o) => NETWORK_OPERATION_TYPES.includes(o.type) && o.status === 'running');
   return active ? { id: active.id, type: active.type } : null;
+}
+
+export interface LockSnapshot {
+  held: boolean;
+  operationId: string | null;
+  /** Client time (ms) when the status containing this lock state was received. */
+  receivedAt: number;
+}
+
+/** Backend lock state older than this is not trusted to block the UI. */
+export const LOCK_STATE_MAX_AGE_MS = 30_000;
+
+/**
+ * Should network actions be disabled? Only the backend's network lock (fresh) decides, plus the
+ * short window between submitting an operation and the backend confirming it. A finished
+ * operation or stale/failed status data never keeps the Connect button disabled.
+ */
+export function computeBusy(input: { lock: LockSnapshot | null; nowMs: number; view: TrackerView; guardPending: boolean }): boolean {
+  if (input.view === 'starting') return true;
+  if (input.view === 'reconnecting' || input.view === 'stalled') return true; // unknown until the device answers
+  if (input.guardPending) return true; // unverified rollback: keep the safety lock
+  const fresh = input.lock && input.nowMs - input.lock.receivedAt <= LOCK_STATE_MAX_AGE_MS;
+  return !!(fresh && input.lock!.held);
+}
+
+/** After HTTP 409: follow the operation holding the lock, or allow a retry if nothing holds it any more. */
+export function resolveAfterConflict(err: unknown, lock: { held: boolean; operationId: string | null } | null): { follow: string } | { retry: true } | { wait: true } {
+  const fromError = operationToFollowFromError(err);
+  if (fromError) return { follow: fromError };
+  if (lock?.held && lock.operationId) return { follow: lock.operationId };
+  if (lock && !lock.held) return { retry: true };
+  return { wait: true };
 }
 
 /** On HTTP 409 OPERATION_IN_PROGRESS: the operation to follow instead of showing an error. */

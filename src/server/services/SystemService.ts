@@ -3,6 +3,7 @@ import type { AppConfig } from '../config/env';
 import { APP_VERSION } from '../config/version';
 import type { ISystemProvider } from '../providers/interfaces';
 import type { Clock } from '../utils/clock';
+import { Coalescer } from '../utils/coalesce';
 import type { EventBus } from '../utils/eventBus';
 import { getRecentAppLogs } from '../utils/logger';
 import { nowIso } from '../utils/time';
@@ -13,6 +14,7 @@ const LEVEL_ORDER = { debug: 0, info: 1, warn: 2, error: 3 } as const;
 
 export class SystemService {
   private resourcesCache: { at: number; value: SystemResourcesDto } | null = null;
+  private readonly cache = new Coalescer();
 
   constructor(
     private readonly provider: ISystemProvider,
@@ -28,7 +30,7 @@ export class SystemService {
   }
 
   async getInfo(): Promise<SystemInfoDto> {
-    const info = await this.provider.getInfo();
+    const info = await this.cache.run('info', 10_000, () => this.provider.getInfo());
     return {
       deviceName: this.config.deviceName,
       ...info,
@@ -47,8 +49,9 @@ export class SystemService {
     return value;
   }
 
+  /** 5 × `systemctl show` per call: cached for a few seconds, concurrent callers share one call. */
   getServices(): Promise<ServiceStatusDto[]> {
-    return this.provider.getServices();
+    return this.cache.run('services', 5000, () => this.provider.getServices());
   }
 
   async getLogs(query: { source?: string; level?: LogLevel; limit: number }): Promise<LogsDto> {

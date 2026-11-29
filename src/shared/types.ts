@@ -108,6 +108,12 @@ export interface WifiNetworkDto {
   saved: boolean;
   savedNetworkId: number | null;
   apChannelImpact: ApChannelImpact;
+  /** DFS channel: the AP must pass a Channel Availability Check (radar listening) first. */
+  dfs: { cacSeconds: number } | null;
+  /** Technical reason when `supported` is false (shown to the user, never hidden). */
+  unsupportedReason: string | null;
+  /** Ids of supported networks that look like the same router (other band / sibling SSID). */
+  alternatives: string[];
 }
 
 export interface WifiNetworksDto {
@@ -117,12 +123,29 @@ export interface WifiNetworksDto {
   activeScanOperationId: string | null;
 }
 
-export type InternetStatus = 'available' | 'unavailable' | 'unknown' | 'checking';
+/**
+ * limited = repeated evidence of a captive portal / isolated network (never from a single probe).
+ */
+export type InternetStatus = 'available' | 'unavailable' | 'limited' | 'unknown' | 'checking';
+
+export interface InternetProbeResultDto {
+  name: string;
+  ok: boolean;
+  latencyMs: number | null;
+  error: string | null;
+}
 
 export interface InternetStatusDto {
   status: InternetStatus;
+  /** Time of the last COMPLETED check (null while the first check of this network runs). */
   checkedAt: string | null;
   latencyMs: number | null;
+  detail?: string | null;
+  /** HTTPS probe failed because the device clock is wrong (certificate "not yet valid"/expired). */
+  clockSkewSuspected?: boolean;
+  probes?: InternetProbeResultDto[];
+  /** Seconds until the next scheduled check (retry 2/5/10 s, then periodic). */
+  nextCheckInSeconds?: number | null;
 }
 
 export type WifiLinkState = 'disconnected' | 'connecting' | 'connected';
@@ -151,6 +174,18 @@ export interface WifiStatusDto {
   activeOperationId: string | null;
   /** Set while a network transaction is open or an independent rollback is still pending. */
   networkGuard: NetworkGuardStatusDto;
+  networkLock: NetworkLockStatusDto;
+}
+
+/**
+ * The backend's network lock — the single source of truth for "is a network change running?".
+ * The UI enables/disables network actions from this, never from cached client state.
+ */
+export interface NetworkLockStatusDto {
+  held: boolean;
+  /** Pollable operation holding the lock (null for internal recovery holders). */
+  operationId: string | null;
+  kind: 'operation' | 'recovery' | null;
 }
 
 export interface NetworkGuardStatusDto {
@@ -500,6 +535,59 @@ export interface PowerActionResultDto {
   scheduledAt: string;
 }
 
+export interface TimeStatusDto {
+  /** Device wall clock (ISO). Only meaningful when `synchronized` is true. */
+  systemTime: string;
+  timezone: string | null;
+  ntpService: 'active' | 'inactive' | 'not-installed' | 'unknown';
+  synchronized: boolean;
+  chrony: { installed: boolean; stratum: number | null; leapStatus: string | null; sources: number | null };
+  lastSuccessfulSync: string | null;
+  /** A sync attempt (online/refresh/burst) is running or scheduled. */
+  syncing: boolean;
+  lastAttempt: { at: string; result: string } | null;
+  message: string | null;
+}
+
+// ---------------------------------------------------------------------------
+// Radio capabilities (single or dual radio, regulatory / DFS)
+// ---------------------------------------------------------------------------
+
+export type DfsState = 'usable' | 'available' | 'unavailable';
+
+export interface RadioChannelDto {
+  channel: number;
+  frequencyMhz: number;
+  band: WifiBand;
+  disabled: boolean;
+  noIr: boolean;
+  radar: boolean;
+  dfsState: DfsState | null;
+  cacMs: number | null;
+  staAllowed: boolean;
+  apAllowed: boolean;
+  /** Why the AP may not use this channel (null when allowed). */
+  apReason: string | null;
+}
+
+export interface RadioCapabilitiesDto {
+  phy: string | null;
+  country: string | null;
+  dfsRegion: string | null;
+  /** brcmfmac firmware performs radar detection/CAC for the AP (NL80211_EXT_FEATURE_DFS_OFFLOAD). */
+  dfsOffload: boolean;
+  /** Driver advertises channel switch (CSA) support. */
+  channelSwitch: boolean;
+  /** Max distinct channels across interfaces (1 = AP and STA must share a channel). */
+  maxConcurrentChannels: number;
+  /** shared = single radio (AP follows STA); dual = independent AP and STA radios. */
+  mode: 'shared' | 'dual';
+  dfsMaxCacSeconds: number;
+  channels: RadioChannelDto[];
+  detectedAt: string;
+  source: 'iw' | 'mock' | 'fallback';
+}
+
 // ---------------------------------------------------------------------------
 // Dashboard
 // ---------------------------------------------------------------------------
@@ -510,4 +598,5 @@ export interface DashboardSummaryDto {
   wifi: WifiStatusDto;
   accessPoint: AccessPointStatusDto;
   services: ServiceStatusDto[];
+  time: TimeStatusDto;
 }

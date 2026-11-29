@@ -33,7 +33,7 @@ export const CONNECT_STAGE: Record<string, StageInfo> = {
   verifying_internet: { label: 'Checking Internet access', tone: 'accent' },
   committing: { label: 'Saving configuration', tone: 'accent' },
   connected: { label: 'Connected · Internet Available', tone: 'success' },
-  connected_no_internet: { label: 'Connected Without Internet', tone: 'warning' },
+  connected_no_internet: { label: 'Connected · Internet not confirmed yet', tone: 'warning' },
   incorrect_password: { label: 'Incorrect Password', tone: 'danger' },
   network_unavailable: { label: 'Network Unavailable', tone: 'danger' },
   connection_failed: { label: 'Connection Failed', tone: 'danger' },
@@ -75,3 +75,18 @@ export const IMPACT_INFO: Record<ApChannelImpact, { label: string; tone: Tone; d
     description: 'This channel (DFS / 6 GHz) cannot be shared with the local access point on a single radio.',
   },
 };
+
+/** One place that turns an Internet status into words (unknown/checking is never "No Internet"). */
+export function internetLabel(status: string, connected: boolean): { badge: string; text: string; tone: Tone } {
+  if (!connected) return { badge: 'Offline', text: 'No external connection', tone: 'neutral' };
+  switch (status) {
+    case 'available':
+      return { badge: 'Available', text: 'Reachable', tone: 'success' };
+    case 'limited':
+      return { badge: 'Limited', text: 'Captive portal or isolated network suspected', tone: 'warning' };
+    case 'unavailable':
+      return { badge: 'No Internet', text: 'Connected without Internet', tone: 'warning' };
+    default:
+      return { badge: 'Checking…', text: 'Checking Internet access…', tone: 'accent' };
+  }
+}

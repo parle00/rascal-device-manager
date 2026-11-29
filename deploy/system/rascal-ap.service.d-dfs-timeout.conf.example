@@ -1,0 +1,7 @@
+# EXAMPLE drop-in: /etc/systemd/system/rascal-ap.service.d/20-dfs-timeout.conf
+# Needed before using DFS channels: hostapd needs the full Channel Availability Check (CAC,
+# typically 60 s on channel 52–64/100–144, 600 s on weather-radar channels which are refused by
+# default) before AP-ENABLED, and rascal-ap-ready.sh waits for it. The default start timeout
+# (90 s) would kill the unit during a CAC.
+[Service]
+TimeoutStartSec=240
