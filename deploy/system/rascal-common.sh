@@ -44,11 +44,26 @@ DRIFT_DEBOUNCE_SECONDS=60
 RECOVERY_MIN_INTERVAL=120
 RECOVERY_BACKOFF=600
 RECOVERY_MAX_QUICK=3
-# DFS (radar) channels for the AP: auto = only when the driver offloads radar detection
-# (DFS_OFFLOAD), the channel is not disabled/unavailable and a country code is set; false = never.
-ALLOW_DFS=auto
+# DFS (radar) channels for the AP. 1.1.3: EXPERIMENTAL and OFF by default. On the Raspberry Pi 4
+# (BCM4345/6, brcmfmac 7.45.265, hostapd 2.11) DFS_OFFLOAD is advertised, yet hostapd stayed in
+# COUNTRY_UPDATE and never completed a CAC. false = never; experimental = only with DFS_OFFLOAD, a
+# consistent regulatory domain (global = country_code, DFS region set, not 98), not quarantined.
+# The 1.1.2 value "auto" is treated as false.
+ALLOW_DFS=false
 # Channels whose Channel Availability Check is longer than this are refused (weather radar: 600 s).
 DFS_MAX_CAC_SECONDS=120
+# hostapd phase budgets (seconds): COUNTRY_UPDATE, reaching AP-ENABLED (non-DFS), CAC margin.
+COUNTRY_UPDATE_TIMEOUT=20
+AP_ENABLE_TIMEOUT=25
+CAC_MARGIN_SECONDS=15
+# A DFS channel whose AP start failed is quarantined: base duration, ×4 per repeat, max 24 h.
+DFS_QUARANTINE_SECONDS=3600
+# During DFS attempts: raise hostapd's log level and capture `iw event` for the diagnostic bundle.
+DFS_DEBUG=true
+# Longest wait for the network lock (helper commands wait less when their own deadline is short).
+HELPER_LOCK_WAIT=60
+# Upper bound for one independent rollback (guard).
+ROLLBACK_MAX_SECONDS=300
 # Time sync (chrony): minimum gap between bursts and between chrony restarts (seconds since boot).
 TIME_BURST_MIN_INTERVAL=60
 TIME_RESTART_MIN_INTERVAL=1800
@@ -70,6 +85,17 @@ DRIFT_FILE=$RUN_DIR/channel-drift
 RECOVERY_FILE=$RUN_DIR/guard.recovery
 TXN_STATUS_FILE=$RUN_DIR/transaction.status
 TIME_STATE_FILE=$RUN_DIR/time-sync.state
+# 1.1.3
+LOCK_OWNER_FILE=$RUN_DIR/network.lock.owner
+AP_START_STATUS=$RUN_DIR/ap-start.status
+START_FAIL_FILE=$RUN_DIR/ap-start-failures
+DFS_STATUS_FILE=$RUN_DIR/dfs.status
+ROLLBACK_STATUS_FILE=$RUN_DIR/rollback.status
+IW_EVENTS_FILE=$RUN_DIR/iw-events.log
+QUARANTINE_FILE=$STATE_DIR/dfs-quarantine
+LAST_GOOD_FILE=$STATE_DIR/ap-last-good
+DFS_VERIFIED_FILE=$STATE_DIR/dfs-verified
+DIAG_DIR=$STATE_DIR/diag
 
 # --- time ---------------------------------------------------------------------------
 # The device has no RTC: the wall clock jumps when NTP syncs. Every deadline/expiry here uses
@@ -113,8 +139,13 @@ rascal_load_conf() {
       WPA_CTRL) [[ "$value" =~ ^/run/[a-zA-Z0-9_./-]+$ ]] && WPA_CTRL="$value" ;;
       AP_ADDRESS) [[ "$value" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}/[0-9]{1,2}$ ]] && AP_ADDRESS="$value" ;;
       AP_READY_SCRIPT) [[ "$value" =~ ^/usr/local/(s)?bin/[a-zA-Z0-9_.-]+$ ]] && AP_READY_SCRIPT="$value" ;;
-      DEFAULT_CHANNEL|STA_WAIT_SECONDS|DRIFT_DEBOUNCE_SECONDS|RECOVERY_MIN_INTERVAL|RECOVERY_BACKOFF|RECOVERY_MAX_QUICK|DFS_MAX_CAC_SECONDS|TIME_BURST_MIN_INTERVAL|TIME_RESTART_MIN_INTERVAL) rascal_is_int "$value" && printf -v "$key" '%s' "$value" ;;
-      ALLOW_DFS) [[ "$value" == "auto" || "$value" == "false" ]] && ALLOW_DFS="$value" ;;
+      DEFAULT_CHANNEL|STA_WAIT_SECONDS|DRIFT_DEBOUNCE_SECONDS|RECOVERY_MIN_INTERVAL|RECOVERY_BACKOFF|RECOVERY_MAX_QUICK|DFS_MAX_CAC_SECONDS|TIME_BURST_MIN_INTERVAL|TIME_RESTART_MIN_INTERVAL|COUNTRY_UPDATE_TIMEOUT|AP_ENABLE_TIMEOUT|CAC_MARGIN_SECONDS|DFS_QUARANTINE_SECONDS|HELPER_LOCK_WAIT|ROLLBACK_MAX_SECONDS) rascal_is_int "$value" && printf -v "$key" '%s' "$value" ;;
+      ALLOW_DFS)
+        case "$value" in
+          experimental|false) ALLOW_DFS="$value" ;;
+          auto) ALLOW_DFS=false; ALLOW_DFS_LEGACY_AUTO=1 ;;  # 1.1.2 value: no longer enables DFS
+        esac ;;
+      DFS_DEBUG) [[ "$value" == "true" || "$value" == "false" ]] && DFS_DEBUG="$value" ;;
       AP_CHANNEL_SWITCH) [[ "$value" == "restart" || "$value" == "csa" ]] && AP_CHANNEL_SWITCH="$value" ;;
       DEFAULT_HW_MODE) [[ "$value" =~ ^[ga]$ ]] && DEFAULT_HW_MODE="$value" ;;
       ALLOW_CHANGES) [[ "$value" == "true" || "$value" == "false" ]] && ALLOW_CHANGES="$value" ;;
@@ -141,11 +172,32 @@ rascal_ensure_dirs() {
   install -d -m 0700 -o root -g root "$STATE_DIR" "$BACKUP_DIR"
 }
 
-# Exclusive network lock on fd 8. $1 = seconds to wait (0 = fail immediately if busy).
+# Exclusive network lock on fd 8. $1 = seconds to wait (0 = fail immediately if busy), $2 = what.
+# On success the owner is recorded (diagnostics only — the kernel releases a flock when the last
+# process holding fd 8 exits; it is never removed "by force"). On failure LOCK_HOLDER describes
+# who holds it. Long-running children must close fd 8 (8>&-) so they cannot keep the lock.
 rascal_lock() {
   rascal_ensure_dirs
   exec 8>"$NETWORK_LOCK"
-  if [[ "${1:-60}" == "0" ]]; then flock -n 8; else flock -w "${1:-60}" 8; fi
+  local ok=0
+  if [[ "${1:-60}" == "0" ]]; then flock -n 8 && ok=1; else flock -w "${1:-60}" 8 && ok=1; fi
+  if (( ok )); then
+    rascal_write_kv_file "$LOCK_OWNER_FILE" 0644 "PID=$$" "WHAT=${2:-${RASCAL_TAG:-unknown}}" "SINCE_MONO=$(rascal_uptime)"
+    return 0
+  fi
+  rascal_lock_holder
+  return 1
+}
+
+rascal_lock_holder() {
+  LOCK_HOLDER="unknown holder"
+  [[ -f "$LOCK_OWNER_FILE" ]] || return 0
+  local pid what since alive=dead pids
+  pid="$(rascal_get_kv "$LOCK_OWNER_FILE" PID)"; what="$(rascal_get_kv "$LOCK_OWNER_FILE" WHAT)"; since="$(rascal_get_kv "$LOCK_OWNER_FILE" SINCE_MONO)"
+  [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null && alive=running
+  [[ "$since" =~ ^[0-9]+$ ]] || since="$(rascal_uptime)"
+  pids="$(fuser "$NETWORK_LOCK" 2>/dev/null | tr -s ' ' | sed 's/^ //' || true)"
+  LOCK_HOLDER="${what:-?} (pid ${pid:-?} ${alive}, $(( $(rascal_uptime) - since )) s${pids:+; open by pid $pids})"
 }
 
 # Replace (or append) KEY=VALUE; "__DELETE__" removes the key. Values go through the
@@ -225,41 +277,264 @@ rascal_phy() {
 
 rascal_dfs_offload() { local phy; phy="$(rascal_phy)"; [[ -n "$phy" ]] && iw phy "$phy" info 2>/dev/null | grep -q 'DFS_OFFLOAD'; }
 
-# Sets CI_FOUND CI_DISABLED CI_NOIR CI_RADAR CI_DFS_STATE CI_CAC_MS for a channel from `iw phy`.
+# Per-channel data. Modern iw prints DFS state / CAC time only in `iw phy <phy> channels`
+# (flags on their own lines: "No IR", "Radar detection"); `iw phy <phy> info` has the flags on the
+# frequency line ("(no IR, radar detection)") and, on old iw, the DFS lines. Both are understood.
+# 1.1.2 read only `info` → preflight showed dfs_state=n/a on the device.
+rascal_phy_channels_text() {
+  local phy out; phy="$(rascal_phy)"; [[ -n "$phy" ]] || return 1
+  out="$(iw phy "$phy" channels 2>/dev/null || true)"
+  grep -q 'MHz \[' <<<"$out" || out="$(iw phy "$phy" info 2>/dev/null || true)"
+  printf '%s\n' "$out"
+}
+
+# Sets CI_FOUND CI_DISABLED CI_NOIR CI_RADAR CI_DFS_STATE CI_CAC_MS for a channel.
 rascal_channel_info() { # channel hw
   CI_FOUND=0; CI_DISABLED=0; CI_NOIR=0; CI_RADAR=0; CI_DFS_STATE=""; CI_CAC_MS=0
-  local phy freq out
-  phy="$(rascal_phy)"; [[ -n "$phy" ]] || return 1
+  local freq out
   freq="$(rascal_freq_for "$1" "$2")"
-  out="$(iw phy "$phy" info 2>/dev/null | awk -v f="$freq" '
+  out="$(rascal_phy_channels_text 2>/dev/null | awk -v f="$freq" '
     /^[[:space:]]*\* [0-9.]+ MHz \[/ { mhz = $2; sub(/\..*/, "", mhz); inf = (mhz == f); if (inf) print "LINE " $0; next }
-    inf && /DFS state:/ { print "STATE " $3 }
-    inf && /DFS CAC time:/ { print "CAC " $4 }
-    inf && !/^[[:space:]][[:space:]][[:space:]]/ { inf = 0 }')"
+    inf && /^[[:space:]]+[A-Za-z]/ { print "ATTR " $0; next }
+    { inf = 0 }')"
   [[ -n "$out" ]] || return 1
   CI_FOUND=1
   grep -q '^LINE.*(disabled)' <<<"$out" && CI_DISABLED=1
-  grep -qiE '^LINE.*(no IR|passive scan)' <<<"$out" && CI_NOIR=1
-  grep -q '^LINE.*radar detection' <<<"$out" && CI_RADAR=1
-  CI_DFS_STATE="$(awk '$1 == "STATE" { print $2; exit }' <<<"$out")"
-  CI_CAC_MS="$(awk '$1 == "CAC" { print $2; exit }' <<<"$out")"; [[ "$CI_CAC_MS" =~ ^[0-9]+$ ]] || CI_CAC_MS=0
+  grep -qiE '^LINE.*(no IR|passive scan)|^ATTR[[:space:]]+(No IR|Passive scan)[[:space:]]*$' <<<"$out" && CI_NOIR=1
+  grep -qiE '^LINE.*radar detection|^ATTR[[:space:]]+Radar detection[[:space:]]*$' <<<"$out" && CI_RADAR=1
+  CI_DFS_STATE="$(awk '$1 == "ATTR" && $2 == "DFS" && $3 == "state:" { print $4; exit }' <<<"$out")"
+  CI_CAC_MS="$(awk '$1 == "ATTR" && $2 == "DFS" && $3 == "CAC" { print $5; exit }' <<<"$out")"; [[ "$CI_CAC_MS" =~ ^[0-9]+$ ]] || CI_CAC_MS=0
   (( CI_RADAR && CI_CAC_MS == 0 )) && CI_CAC_MS=60000
   return 0
 }
 
+# DFS band (ETSI/FCC 52–64, 100–144) or flagged radar by the kernel. Used for quarantine decisions:
+# under a foreign domain (e.g. CN via country IE) a DFS channel may show up as merely "disabled".
+rascal_is_dfs_channel() { # channel hw
+  [[ "$2" == "a" ]] || return 1
+  if (( ($1 >= 52 && $1 <= 64) || ($1 >= 100 && $1 <= 144) )); then return 0; fi
+  rascal_channel_info "$1" "$2" && (( CI_RADAR ))
+}
+
+# --- regulatory domain (never changed here; no "iw reg set" anywhere) -------------------
+# Sets REG_GLOBAL REG_GLOBAL_DFS REG_PHY REG_PHY_DFS from `iw reg get`. 00 = world,
+# 98 = intersection (e.g. user setting × country IE of the upstream AP), 99 = driver-built.
+rascal_reg_info() {
+  REG_GLOBAL=""; REG_GLOBAL_DFS=""; REG_PHY=""; REG_PHY_DFS=""
+  local kind cc dfs
+  while IFS=' ' read -r kind cc dfs; do
+    case "$kind" in
+      G) REG_GLOBAL="$cc"; REG_GLOBAL_DFS="$dfs" ;;
+      P) REG_PHY="$cc"; REG_PHY_DFS="$dfs" ;;
+    esac
+  done < <(iw reg get 2>/dev/null | awk '
+    /^global[[:space:]]*$/ { sec = "G"; next }
+    /^phy#[0-9]+/ { sec = "P"; next }
+    /^country [A-Z0-9][A-Z0-9]:/ { cc = substr($2, 1, 2); d = ($3 ~ /^DFS-/) ? $3 : "-"; s = (sec == "") ? "G" : sec; if (!(s in seen)) { print s, cc, d; seen[s] = 1 } }')
+}
+
+rascal_reg_kind() {
+  case "${1:-}" in
+    00) echo world ;; 98) echo intersected ;; 99) echo driver ;;
+    [A-Z][A-Z]) echo country ;;
+    *) echo unknown ;;
+  esac
+}
+
+# Is the regulatory state a consistent basis for a DFS AP? Sets DFS_REG_REASON when not.
+rascal_dfs_reg_ok() {
+  DFS_REG_REASON=""
+  local cc; cc="$(rascal_get_kv "$HOSTAPD_CONF" country_code)"
+  rascal_reg_info
+  [[ -n "$cc" && "$cc" != "00" ]] || { DFS_REG_REASON="DFS requires country_code in $HOSTAPD_CONF"; return 1; }
+  case "$(rascal_reg_kind "$REG_GLOBAL")" in
+    country) ;;
+    intersected) DFS_REG_REASON="regulatory domain is 98 (intersection — e.g. country_code $cc combined with the upstream router's country IE)"; return 1 ;;
+    *) DFS_REG_REASON="regulatory domain '${REG_GLOBAL:-?}' is not a country"; return 1 ;;
+  esac
+  [[ "$REG_GLOBAL" == "$cc" ]] || { DFS_REG_REASON="regulatory domain is $REG_GLOBAL (likely the upstream router's country IE), country_code is $cc"; return 1; }
+  [[ -n "$REG_GLOBAL_DFS" && "$REG_GLOBAL_DFS" != "-" && "$REG_GLOBAL_DFS" != "DFS-UNSET" ]] || { DFS_REG_REASON="regulatory domain $REG_GLOBAL has no DFS region"; return 1; }
+  [[ "$(rascal_reg_kind "$REG_PHY")" != "intersected" ]] || { DFS_REG_REASON="radio uses an intersected regulatory domain (98)"; return 1; }
+  return 0
+}
+
+# --- DFS quarantine (root state; published world-readable in dfs.status) -----------------
+# Lines: CHANNEL|BOOT_ID|SINCE_MONO|DURATION|COUNT|REASON. After a reboot the countdown restarts.
+rascal_quarantine_check() { # channel → 0 if quarantined; sets Q_REASON Q_REMAINING Q_COUNT
+  Q_REASON=""; Q_REMAINING=0; Q_COUNT=0
+  rascal_trusted_file "$QUARANTINE_FILE" || return 1
+  local line ch boot since dur count reason now
+  line="$(awk -F'|' -v c="$1" '$1 == c { print; exit }' "$QUARANTINE_FILE")"
+  [[ -n "$line" ]] || return 1
+  IFS='|' read -r ch boot since dur count reason <<<"$line"
+  [[ "$since" =~ ^[0-9]+$ && "$dur" =~ ^[0-9]+$ && "$count" =~ ^[0-9]+$ ]] || return 1
+  now="$(rascal_uptime)"; Q_COUNT="$count"; Q_REASON="$reason"
+  if [[ "$boot" == "$(rascal_boot_id)" ]]; then Q_REMAINING=$(( since + dur - now )); else Q_REMAINING=$(( dur - now )); fi
+  (( Q_REMAINING > 0 ))
+}
+
+rascal_quarantine_add() { # channel reason
+  rascal_ensure_dirs
+  local ch="$1" reason="${2//[^a-z0-9_-]/}" count=1 dur tmp prev
+  [[ -n "$reason" ]] || reason=failed
+  if rascal_trusted_file "$QUARANTINE_FILE"; then
+    prev="$(awk -F'|' -v c="$ch" '$1 == c { print $5; exit }' "$QUARANTINE_FILE")"
+    [[ "$prev" =~ ^[0-9]+$ ]] && count=$(( prev + 1 ))
+  fi
+  dur="$DFS_QUARANTINE_SECONDS"; local i; for (( i = 1; i < count && dur < 86400; i++ )); do dur=$(( dur * 4 )); done
+  (( dur > 86400 )) && dur=86400
+  tmp="$(mktemp "$QUARANTINE_FILE.XXXXXX")"
+  { [[ -f "$QUARANTINE_FILE" ]] && awk -F'|' -v c="$ch" '$1 != c' "$QUARANTINE_FILE"; printf '%s|%s|%s|%s|%s|%s\n' "$ch" "$(rascal_boot_id)" "$(rascal_uptime)" "$dur" "$count" "$reason"; } > "$tmp"
+  chmod 0600 "$tmp"; chown root:root "$tmp"; mv -f "$tmp" "$QUARANTINE_FILE"
+  rascal_log "DFS channel $ch quarantined for $(( dur / 60 )) min ($reason, failure #$count)"
+  rascal_dfs_publish
+}
+
+rascal_quarantine_clear() { # channel|all
+  rascal_trusted_file "$QUARANTINE_FILE" || { rascal_dfs_publish; return 0; }
+  if [[ "$1" == "all" ]]; then rm -f "$QUARANTINE_FILE"; rm -f "$START_FAIL_FILE"
+  else
+    local tmp; tmp="$(mktemp "$QUARANTINE_FILE.XXXXXX")"
+    awk -F'|' -v c="$1" '$1 != c' "$QUARANTINE_FILE" > "$tmp"; chmod 0600 "$tmp"; mv -f "$tmp" "$QUARANTINE_FILE"
+    rascal_start_failures_reset "$1"
+  fi
+  rascal_log "DFS quarantine cleared: $1"
+  rascal_dfs_publish
+}
+
+# World-readable DFS policy state for the panel (no secrets).
+rascal_dfs_publish() {
+  rascal_ensure_dirs
+  local entries="" ch
+  if rascal_trusted_file "$QUARANTINE_FILE"; then
+    for ch in $(cut -d'|' -f1 "$QUARANTINE_FILE"); do
+      rascal_quarantine_check "$ch" && entries+="${entries:+ }$ch:$Q_REASON:$Q_REMAINING:$Q_COUNT"
+    done
+  fi
+  local vch="" vat=""
+  if rascal_trusted_file "$DFS_VERIFIED_FILE"; then vch="$(rascal_get_kv "$DFS_VERIFIED_FILE" CHANNEL)"; vat="$(rascal_get_kv "$DFS_VERIFIED_FILE" AT)"; fi
+  rascal_write_kv_file "$DFS_STATUS_FILE" 0644 "ALLOW_DFS=$ALLOW_DFS" "LEGACY_AUTO=${ALLOW_DFS_LEGACY_AUTO:-0}" "PUBLISHED_MONO=$(rascal_uptime)" "QUARANTINE=$entries" "VERIFIED_CHANNEL=$vch" "VERIFIED_AT=$vat"
+}
+
+# --- AP start bookkeeping (failures this boot, last verified safe channel) ---------------
+# START_FAIL_FILE lines: CHANNEL|COUNT|BOOT_ID|LAST_FAILURE
+rascal_start_failures_get() { # channel → prints count (this boot); sets START_LAST_FAIL
+  START_LAST_FAIL=""
+  [[ -f "$START_FAIL_FILE" ]] || { echo 0; return; }
+  local line c n boot f
+  line="$(awk -F'|' -v c="$1" '$1 == c { print; exit }' "$START_FAIL_FILE")"
+  IFS='|' read -r c n boot f <<<"$line"
+  if [[ "$boot" == "$(rascal_boot_id)" && "$n" =~ ^[0-9]+$ ]]; then START_LAST_FAIL="$f"; echo "$n"; else echo 0; fi
+}
+
+rascal_start_failures_reset() { # channel
+  [[ -f "$START_FAIL_FILE" ]] || return 0
+  local tmp; tmp="$(mktemp "$START_FAIL_FILE.XXXXXX")"
+  awk -F'|' -v c="$1" '$1 != c' "$START_FAIL_FILE" > "$tmp"; chmod 0644 "$tmp"; mv -f "$tmp" "$START_FAIL_FILE"
+}
+
+# Records a failed AP start: count, quarantine for DFS channels, diagnostic bundle. Prints the bundle name.
+rascal_start_failed() { # channel hw failure
+  rascal_ensure_dirs
+  local n tmp; n="$(rascal_start_failures_get "$1")"; n=$(( n + 1 ))
+  tmp="$(mktemp "$START_FAIL_FILE.XXXXXX")"
+  { [[ -f "$START_FAIL_FILE" ]] && awk -F'|' -v c="$1" '$1 != c' "$START_FAIL_FILE"; printf '%s|%s|%s|%s\n' "$1" "$n" "$(rascal_boot_id)" "${3//[^a-z0-9_-]/}"; } > "$tmp"
+  chmod 0644 "$tmp"; chown root:root "$tmp"; mv -f "$tmp" "$START_FAIL_FILE"
+  if rascal_is_dfs_channel "$1" "$2"; then rascal_quarantine_add "$1" "$3"; fi
+  rascal_diag_collect "ap-start-${3//_/-}"
+}
+
+rascal_start_ok() { # channel hw
+  rascal_ensure_dirs
+  rascal_start_failures_reset "$1"
+  rascal_write_kv_file "$LAST_GOOD_FILE" 0600 "CHANNEL=$1" "HW_MODE=$2" "DFS=$(rascal_is_dfs_channel "$1" "$2" && echo 1 || echo 0)" "AT_MONO=$(rascal_uptime)"
+  if rascal_is_dfs_channel "$1" "$2"; then
+    rascal_write_kv_file "$DFS_VERIFIED_FILE" 0600 "CHANNEL=$1" "AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)" "BOOT_ID=$(rascal_boot_id)"
+    rascal_log "DFS channel $1 reached AP-ENABLED on this device (recorded as verified)"
+    rascal_dfs_publish
+  else
+    rascal_write_kv_file "$LAST_GOOD_FILE.nondfs" 0600 "CHANNEL=$1" "HW_MODE=$2" "AT_MONO=$(rascal_uptime)"
+  fi
+}
+
+# Last verified safe (non-DFS) channel, else DEFAULT_CHANNEL. Sets SAFE_CH SAFE_HW.
+rascal_safe_channel() {
+  SAFE_CH="$DEFAULT_CHANNEL"; SAFE_HW="$DEFAULT_HW_MODE"
+  if rascal_trusted_file "$LAST_GOOD_FILE.nondfs"; then
+    local c h; c="$(rascal_get_kv "$LAST_GOOD_FILE.nondfs" CHANNEL)"; h="$(rascal_get_kv "$LAST_GOOD_FILE.nondfs" HW_MODE)"
+    if rascal_valid_channel "$c" "$h" && rascal_ap_channel_allowed "$c" "$h" && (( $(rascal_start_failures_get "$c") < 2 )); then SAFE_CH="$c"; SAFE_HW="$h"; return 0; fi
+  fi
+  if ! rascal_ap_channel_allowed "$SAFE_CH" "$SAFE_HW" || (( $(rascal_start_failures_get "$SAFE_CH") >= 2 )); then SAFE_CH=6; SAFE_HW=g; fi
+}
+
+# Writes /run/rascal-helper/ap-start.status (world-readable). Uses AS_* variables.
+rascal_ap_start_status() {
+  rascal_ensure_dirs
+  rascal_write_kv_file "$AP_START_STATUS" 0644 "CHANNEL=${AS_CHANNEL:-}" "HW_MODE=${AS_HW:-}" "RESULT=${AS_RESULT:-starting}" "PHASE=${AP_PHASE:-}" \
+    "FAIL=${AS_FAIL:-}" "PHASES=${AP_PHASES:-}" "DIAG=${AS_DIAG:-}" "FALLBACK_FROM=${AS_FALLBACK_FROM:-}" "FALLBACK_REASON=${AS_FALLBACK_REASON:-}" \
+    "AT_MONO=${AS_START_MONO:-$(rascal_uptime)}" "BOOT_ID=$(rascal_boot_id)"
+}
+
+# --- diagnostics (root-only directory; read through the helper; secrets removed) ---------
+rascal_diag_collect() { # tag → prints the bundle name
+  install -d -m 0700 -o root -g root "$DIAG_DIR"
+  local tag="${1//[^a-z0-9_-]/}" name phy
+  name="$(date -u +%Y%m%dT%H%M%S)-${tag:-manual}.txt"
+  phy="$(rascal_phy)"
+  {
+    echo "# Rascal diagnostic bundle: ${tag:-manual}"
+    echo "date=$(date -u +%Y-%m-%dT%H:%M:%SZ) uptime=$(rascal_uptime) boot=$(rascal_boot_id)"
+    echo "## ap-start.status"; cat "$AP_START_STATUS" 2>/dev/null
+    echo "## dfs.status"; cat "$DFS_STATUS_FILE" 2>/dev/null
+    echo "## hostapd_cli status"; timeout 5 hostapd_cli -i "$AP_IF" status 2>&1
+    echo "## iw reg get"; timeout 5 iw reg get 2>&1
+    echo "## iw dev"; timeout 5 iw dev 2>&1
+    echo "## iw phy $phy channels (5 GHz)"; timeout 5 iw phy "$phy" channels 2>&1 | sed -n '/Band 2/,$p' | head -n 250
+    echo "## iw phy $phy info (DFS / combinations)"; timeout 5 iw phy "$phy" info 2>&1 | grep -E 'DFS|combinations|#channels|channel_switch' | head -n 30
+    echo "## hostapd-ap0.conf (secrets removed)"; grep -vE '^(wpa_passphrase|sae_password|wpa_psk|wep_key)' "$HOSTAPD_CONF" 2>/dev/null
+    echo "## journal $AP_SERVICE (hostapd output, last 15 min)"; timeout 10 journalctl -u "$AP_SERVICE" --since -15min --no-pager -n 400 2>&1 | grep -viE 'passphrase|psk'
+    echo "## kernel: cfg80211 / brcmfmac / regulatory (last 15 min)"; timeout 10 journalctl -k --since -15min --no-pager 2>&1 | grep -iE 'brcmf|cfg80211|regulatory|dfs|radar|country' | tail -n 150
+    echo "## iw event capture"; tail -n 300 "$IW_EVENTS_FILE" 2>/dev/null
+    echo "## rascal scripts (last 15 min)"; timeout 10 journalctl -t rascal-helper -t rascal-network-guard -t rascal-ap-setup -t rascal-ap-ready --since -15min --no-pager -n 250 2>&1
+  } > "$DIAG_DIR/$name" 2>&1 8>&-
+  chmod 0600 "$DIAG_DIR/$name"
+  ls -1t "$DIAG_DIR"/*.txt 2>/dev/null | tail -n +21 | while read -r old; do rm -f "$old"; done
+  echo "$name"
+}
+
+# DFS attempts: hostapd DEBUG log level + `iw event` capture (both only for diagnostics).
+rascal_dfs_debug_begin() { # seconds
+  DEBUG_ACTIVE=0
+  [[ "$DFS_DEBUG" == "true" ]] || return 0
+  DEBUG_ACTIVE=1
+  ( exec timeout "$1" iw event -t ) > "$IW_EVENTS_FILE" 2>&1 8>&- &
+  IW_EVENT_PID=$!
+}
+
+rascal_dfs_debug_end() {
+  (( ${DEBUG_ACTIVE:-0} )) || return 0
+  [[ -n "${IW_EVENT_PID:-}" ]] && kill "$IW_EVENT_PID" 2>/dev/null || true
+  hostapd_cli -i "$AP_IF" log_level INFO >/dev/null 2>&1 || true
+  DEBUG_ACTIVE=0
+}
+
 # May the AP transmit on this channel? Sets AP_DENY_REASON when not. Never bypasses regulatory
-# or radar protections: DFS requires driver radar detection (DFS_OFFLOAD) and a country code.
+# or radar protections. DFS additionally: experimental opt-in, DFS_OFFLOAD, consistent regulatory
+# domain, not quarantined, not unavailable, CAC within the limit.
 rascal_ap_channel_allowed() { # channel hw
   AP_DENY_REASON=""
   rascal_valid_channel "$1" "$2" || { AP_DENY_REASON="invalid channel"; return 1; }
-  [[ "$2" == "g" ]] && return 0
+  if [[ "$2" == "g" ]]; then
+    if rascal_channel_info "$1" "$2" && (( CI_DISABLED )); then AP_DENY_REASON="channel $1 disabled by the regulatory domain"; return 1; fi
+    return 0
+  fi
   if ! rascal_channel_info "$1" "$2"; then AP_DENY_REASON="channel $1 not offered by the hardware"; return 1; fi
-  (( CI_DISABLED )) && { AP_DENY_REASON="channel $1 disabled by the regulatory domain"; return 1; }
+  (( CI_DISABLED )) && { rascal_reg_info; AP_DENY_REASON="channel $1 disabled by the regulatory domain ${REG_GLOBAL:-?}"; return 1; }
   if (( CI_RADAR )); then
-    [[ "$ALLOW_DFS" == "auto" ]] || { AP_DENY_REASON="DFS channels disabled (ALLOW_DFS=false)"; return 1; }
+    [[ "$ALLOW_DFS" == "experimental" ]] || { AP_DENY_REASON="DFS for the AP is experimental and disabled (ALLOW_DFS=${ALLOW_DFS}${ALLOW_DFS_LEGACY_AUTO:+; the 1.1.2 value auto is no longer honoured})"; return 1; }
+    rascal_quarantine_check "$1" && { AP_DENY_REASON="DFS channel $1 quarantined for $(( Q_REMAINING / 60 )) min ($Q_REASON)"; return 1; }
     rascal_dfs_offload || { AP_DENY_REASON="driver has no DFS offload (no radar detection for the AP)"; return 1; }
-    local cc; cc="$(rascal_get_kv "$HOSTAPD_CONF" country_code)"
-    [[ -n "$cc" && "$cc" != "00" ]] || { AP_DENY_REASON="DFS requires country_code in $HOSTAPD_CONF"; return 1; }
+    rascal_dfs_reg_ok || { AP_DENY_REASON="$DFS_REG_REASON"; return 1; }
     [[ "$CI_DFS_STATE" != "unavailable" ]] || { AP_DENY_REASON="radar detected recently on channel $1 (non-occupancy period)"; return 1; }
     if [[ "$CI_DFS_STATE" != "available" ]] && (( CI_CAC_MS > DFS_MAX_CAC_SECONDS * 1000 )); then
       AP_DENY_REASON="CAC of $(( CI_CAC_MS / 1000 )) s exceeds DFS_MAX_CAC_SECONDS"; return 1
@@ -301,14 +576,13 @@ rascal_ap_health() {
   hstatus="$(hostapd_cli -i "$AP_IF" status 2>/dev/null || true)"
   H_HOSTAPD_CHANNEL="$(printf '%s\n' "$hstatus" | awk -F= '$1 == "channel" { print $2; exit }')"
   H_HOSTAPD_STATE="$(printf '%s\n' "$hstatus" | awk -F= '$1 == "state" { print $2; exit }')"
-  H_CAC=0
-  # Only AP-ENABLED counts as broadcasting. state=DFS = Channel Availability Check running.
-  if [[ -n "$H_HOSTAPD_STATE" ]]; then
-    [[ "$H_HOSTAPD_STATE" == "ENABLED" ]] && H_BROADCAST=1
-    [[ "$H_HOSTAPD_STATE" == "DFS" ]] && H_CAC=1
-  elif iw dev "$AP_IF" info 2>/dev/null | grep -q 'type AP' && [[ -n "$(rascal_iw_channel "$AP_IF")" ]]; then
-    H_BROADCAST=1 # hostapd_cli unusable: fall back to iw
-  fi
+  H_CAC=0; H_COUNTRY_UPDATE=0
+  # Only AP-ENABLED counts as broadcasting. state=DFS = Channel Availability Check running,
+  # COUNTRY_UPDATE = waiting for the kernel to confirm the regulatory domain. 1.1.3: no `iw`
+  # "type AP" fallback — on the device it reported an AP that never reached AP-ENABLED.
+  [[ "$H_HOSTAPD_STATE" == "ENABLED" ]] && H_BROADCAST=1
+  [[ "$H_HOSTAPD_STATE" == "DFS" ]] && H_CAC=1
+  [[ "$H_HOSTAPD_STATE" == "COUNTRY_UPDATE" ]] && H_COUNTRY_UPDATE=1
   ip -4 -o addr show dev "$AP_IF" 2>/dev/null | grep -qw "inet $AP_ADDRESS" && H_IP=1
   systemctl is-active --quiet "$DHCP_SERVICE" && H_DHCP=1
   H_CHANNEL="$(rascal_iw_channel "$AP_IF")"
@@ -316,7 +590,8 @@ rascal_ap_health() {
   if [[ -n "$H_CHANNEL" ]] && { [[ -n "$H_CONF_CHANNEL" && "$H_CONF_CHANNEL" != "$H_CHANNEL" ]] || [[ -n "$H_HOSTAPD_CHANNEL" && "$H_HOSTAPD_CHANNEL" != "$H_CHANNEL" ]]; }; then H_DRIFT=1; fi
   (( H_SERVICE )) || H_ISSUES+="service-inactive "
   (( H_CAC )) && H_ISSUES+="dfs-cac-in-progress "
-  (( H_BROADCAST || H_CAC )) || H_ISSUES+="not-broadcasting "
+  (( H_COUNTRY_UPDATE )) && H_ISSUES+="hostapd-country-update "
+  (( H_BROADCAST || H_CAC || H_COUNTRY_UPDATE )) || H_ISSUES+="not-broadcasting(${H_HOSTAPD_STATE:-no-hostapd-state}) "
   (( H_IP )) || H_ISSUES+="no-ap-address "
   (( H_DHCP )) || H_ISSUES+="dhcp-inactive "
   (( H_SERVICE && H_BROADCAST && H_IP && H_DHCP ))
@@ -366,48 +641,131 @@ rascal_try_csa() { # channel hw
   return 1
 }
 
-# DFS safety net: if the AP cannot come up on a radar channel (radar detected → non-occupancy,
-# CAC failed, permission withdrawn), move it to the default channel so local access returns.
-# The station is disconnected first so it cannot drag the single radio back to that channel.
-rascal_dfs_fallback() {
+# Seconds to wait for AP-ENABLED after (re)starting hostapd on a channel: COUNTRY_UPDATE budget +
+# enable budget + CAC (DFS) + margin. rascal-ap.service needs a longer TimeoutStartSec.
+rascal_ap_start_wait_for() { # channel hw
+  local cac; cac="$(rascal_cac_seconds "${1:-0}" "${2:-g}")"
+  echo $(( COUNTRY_UPDATE_TIMEOUT + AP_ENABLE_TIMEOUT + cac + (cac > 0 ? CAC_MARGIN_SECONDS : 0) ))
+}
+
+rascal_ap_start_wait() {
+  rascal_ap_start_wait_for "$(rascal_get_kv "$HOSTAPD_CONF" channel)" "$(rascal_get_kv "$HOSTAPD_CONF" hw_mode)"
+}
+
+rascal_hostapd_state() { timeout 5 hostapd_cli -i "$AP_IF" status 2>/dev/null | awk -F= '$1 == "state" { print $2; exit }' || true; }
+
+# Follows hostapd's phases with separate budgets until AP-ENABLED:
+#   COUNTRY_UPDATE ≤ COUNTRY_UPDATE_TIMEOUT → DFS (CAC) ≤ CAC + CAC_MARGIN_SECONDS → ENABLED
+# Sets AP_PHASE (last state), AP_PHASES ("STATE@seconds,…") and AP_FAIL on failure:
+#   country_update_timeout | cac_timeout | dfs_failed | no_ir | service_failed | enable_timeout
+# $3=1: publish progress to ap-start.status (rascal-ap-ready.sh).
+rascal_ap_wait_enabled() { # channel total_budget [record]
+  AP_FAIL=""; AP_PHASE=""; AP_PHASES=""
+  local ch="$1" budget="$2" record="${3:-0}" start now pstart st last="__none__" cac dbg=0
+  cac="$(rascal_cac_seconds "$ch" "$(rascal_hw_for_channel "${ch:-1}")")"
+  start="$(rascal_uptime)"; pstart="$start"
+  while :; do
+    now="$(rascal_uptime)"
+    st="$(rascal_hostapd_state)"
+    if [[ "$st" != "$last" ]]; then
+      if [[ -n "$st" ]]; then
+        AP_PHASES+="${AP_PHASES:+,}${st}@$(( now - start ))"
+        rascal_log "hostapd state ${last/__none__/-} → $st after $(( now - start )) s (channel $ch)"
+      fi
+      last="$st"; pstart="$now"; AP_PHASE="$st"
+      (( record )) && rascal_ap_start_status
+    fi
+    if (( ${DEBUG_ACTIVE:-0} && ! dbg )) && [[ -n "$st" ]]; then hostapd_cli -i "$AP_IF" log_level DEBUG >/dev/null 2>&1 && dbg=1; fi
+    case "$st" in
+      ENABLED) return 0 ;;
+      COUNTRY_UPDATE) (( now - pstart >= COUNTRY_UPDATE_TIMEOUT )) && { AP_FAIL=country_update_timeout; return 1; } ;;
+      DFS) (( now - pstart >= cac + CAC_MARGIN_SECONDS )) && { AP_FAIL=cac_timeout; return 1; } ;;
+      NO_IR) (( now - pstart >= 10 )) && { AP_FAIL=no_ir; return 1; } ;;
+      DISABLED|UNINITIALIZED)
+        [[ "$AP_PHASES" == *DFS@* ]] && { AP_FAIL=dfs_failed; return 1; }
+        (( now - pstart >= 15 )) && { AP_FAIL=enable_timeout; return 1; } ;;
+      "") systemctl is-failed --quiet "$AP_SERVICE" && { AP_FAIL=service_failed; return 1; } ;;
+    esac
+    (( now - start >= budget )) && { AP_FAIL="enable_timeout"; return 1; }
+    sleep 1
+  done
+}
+
+# Restarts the AP without blocking on systemd (systemctl restart would wait for the whole
+# ExecStartPost, i.e. up to TimeoutStartSec, and could outlive the caller's deadline) and tracks
+# the NEW invocation's phases. Uses the verdict of rascal-ap-ready.sh when it reports one.
+# Returns 0 only when the AP is ENABLED on the expected channel. Sets AP_FAIL/AP_PHASE/AP_PHASES,
+# AP_FALLBACK_CH when the start-up scripts fell back to a safe channel.
+rascal_ap_restart_tracked() { # expected_channel
+  local exp="$1" inv0 inv t0 i budget hw
+  AP_FALLBACK_CH=""
+  hw="$(rascal_hw_for_channel "${exp:-1}")"
+  inv0="$(systemctl show -p InvocationID --value "$AP_SERVICE" 2>/dev/null || true)"
+  t0="$(rascal_uptime)"
+  systemctl restart --no-block "$AP_SERVICE" || true
+  for (( i = 0; i < 30; i++ )); do
+    inv="$(systemctl show -p InvocationID --value "$AP_SERVICE" 2>/dev/null || true)"
+    [[ -n "$inv" && "$inv" != "$inv0" ]] && break
+    sleep 1
+  done
+  budget="$(rascal_ap_start_wait_for "$exp" "$hw")"
+  if rascal_ap_wait_enabled "$exp" "$(( budget + 10 ))" 0; then
+    rascal_ap_health || true
+    [[ -z "$exp" || "${H_CHANNEL:-}" == "$exp" ]] && return 0
+    # ENABLED, but not where we asked: the start-up scripts refused the channel or fell back.
+    AP_FALLBACK_CH="${H_CHANNEL:-}"
+    AP_FAIL="$(rascal_get_kv "$AP_START_STATUS" FALLBACK_REASON)"
+    [[ -n "$AP_FAIL" ]] || AP_FAIL=wrong_channel
+    return 1
+  fi
+  # The ready script may already have recorded the reason (and systemd restarted on a safe channel).
+  local res at fail
+  res="$(rascal_get_kv "$AP_START_STATUS" RESULT)"; at="$(rascal_get_kv "$AP_START_STATUS" AT_MONO)"; fail="$(rascal_get_kv "$AP_START_STATUS" FAIL)"
+  if [[ "$res" == "failed" && "$at" =~ ^[0-9]+$ ]] && (( at >= t0 )) && [[ -n "$fail" ]]; then AP_FAIL="$fail"; fi
+  return 1
+}
+
+# Moves the AP to the last verified safe channel after a failed start (never loops on a failing
+# DFS channel). The station is disconnected first so it cannot drag the single radio back.
+# Returns 1 when the AP already is on the safe channel.
+rascal_ap_fallback_safe() { # reason
   local ch hw; ch="$(rascal_get_kv "$HOSTAPD_CONF" channel)"; hw="$(rascal_get_kv "$HOSTAPD_CONF" hw_mode)"
-  [[ "$hw" == "a" ]] && rascal_channel_info "$ch" "$hw" && (( CI_RADAR )) || return 1
-  rascal_log "DFS fallback: AP cannot run on channel $ch (dfs state ${CI_DFS_STATE:-?}); moving to channel $DEFAULT_CHANNEL"
+  if rascal_is_dfs_channel "$ch" "$hw" && ! rascal_quarantine_check "$ch"; then rascal_quarantine_add "$ch" "${1:-recovery}"; fi
+  rascal_safe_channel
+  [[ "$ch" == "$SAFE_CH" && "$hw" == "$SAFE_HW" ]] && return 1
+  rascal_log "fallback: AP cannot run on channel $ch (${1:-unknown}); moving to the last verified safe channel $SAFE_CH"
   rascal_wpa disconnect >/dev/null 2>&1 || true
-  rascal_override_write "$DEFAULT_CHANNEL" "$DEFAULT_HW_MODE" 600
-  rascal_apply_channel "$DEFAULT_CHANNEL" "$DEFAULT_HW_MODE"
-  rascal_write_kv_file "$RUN_DIR/dfs-fallback.state" 0644 "FROM_CHANNEL=$ch" "DFS_STATE=${CI_DFS_STATE:-}" "AT_MONO=$(rascal_uptime)"
-  systemctl restart "$AP_SERVICE" || true
+  rascal_override_write "$SAFE_CH" "$SAFE_HW" 600
+  rascal_apply_channel "$SAFE_CH" "$SAFE_HW"
+  rascal_write_kv_file "$RUN_DIR/dfs-fallback.state" 0644 "FROM_CHANNEL=$ch" "REASON=${1:-}" "TO_CHANNEL=$SAFE_CH" "AT_MONO=$(rascal_uptime)"
   return 0
 }
 
-# Seconds to wait for AP-ENABLED after (re)starting hostapd on the configured channel.
-rascal_ap_start_wait() {
-  local ch hw; ch="$(rascal_get_kv "$HOSTAPD_CONF" channel)"; hw="$(rascal_get_kv "$HOSTAPD_CONF" hw_mode)"
-  echo $(( 20 + $(rascal_cac_seconds "${ch:-0}" "${hw:-g}") ))
-}
-
-# "Restore local access": restart AP, ensure the AP address, restart DHCP, verify.
+# "Restore local access": restart AP (tracked), fall back to the safe channel if it does not come
+# up, ensure the AP address and DHCP, verify.
 rascal_ap_recover() {
   rascal_ap_health && return 0
   rascal_log "AP unhealthy (${H_ISSUES% }), recovering"
   # A running CAC is not a failure: wait for it instead of restarting (which would restart the CAC).
   if (( H_CAC )); then rascal_wait_ap_healthy "$(rascal_ap_start_wait)" && return 0; fi
-  systemctl restart "$AP_SERVICE" || true
-  local i wait; wait="$(rascal_ap_start_wait)"
-  for (( i = 0; i < wait; i++ )); do rascal_ap_health || true; (( H_BROADCAST )) && break; sleep 1; done
-  if ! (( H_BROADCAST )) && rascal_dfs_fallback; then
-    for (( i = 0; i < 20; i++ )); do rascal_ap_health || true; (( H_BROADCAST )) && break; sleep 1; done
+  local ch; ch="$(rascal_get_kv "$HOSTAPD_CONF" channel)"
+  if ! rascal_ap_restart_tracked "$ch"; then
+    rascal_ap_health || true
+    if ! (( H_BROADCAST )) && rascal_ap_fallback_safe "${AP_FAIL:-recovery}"; then
+      rascal_ap_restart_tracked "$SAFE_CH" || true
+    fi
   fi
-  if ! (( H_IP )); then
-    if [[ -x "$AP_READY_SCRIPT" ]]; then timeout 30 "$AP_READY_SCRIPT" || true; fi
+  rascal_ap_health || true
+  if (( H_BROADCAST )) && ! (( H_IP )); then
+    if [[ -x "$AP_READY_SCRIPT" ]]; then timeout 30 "$AP_READY_SCRIPT" 8>&- || true; fi
     rascal_ap_health || true
     if ! (( H_IP )); then
       ip link set "$AP_IF" up 2>/dev/null || true
       ip addr replace "$AP_ADDRESS" dev "$AP_IF" || true
     fi
   fi
-  systemctl restart "$DHCP_SERVICE" || true
+  # dnsmasq binds to ap0: restart it after the AP came back (bounded, never blocks the caller long).
+  timeout 30 systemctl restart "$DHCP_SERVICE" 8>&- || true
   rascal_wait_ap_healthy 15
 }
 
@@ -496,55 +854,118 @@ rascal_time_sync() { # reason
   return 0
 }
 
-# --- rollback (guard + helper txn-rollback share this) ------------------------------------------
+# --- rollback (independent: runs in the guard / its own systemd unit) -------------------------
+# Bounded by ROLLBACK_MAX_SECONDS. Every step is reported with its real outcome in the
+# world-readable rollback.status (STEP=id:status:seconds:detail), so the panel can show what
+# actually happened. A previous channel that is no longer allowed (quarantine, regulatory) is
+# replaced by the last verified safe channel.
+RB_STEPS=()
+RB_START=0
+
+rascal_rollback_publish() { # state [detail]
+  rascal_ensure_dirs
+  local lines=("ID=${TXN_ID:-}" "STATE=$1" "DETAIL=${2:-}" "STARTED_MONO=$RB_START" "UPDATED_MONO=$(rascal_uptime)")
+  local x; for x in ${RB_STEPS[@]+"${RB_STEPS[@]}"}; do lines+=("STEP=$x"); done
+  rascal_write_kv_file "$ROLLBACK_STATUS_FILE" 0644 "${lines[@]}"
+}
+
+rb_step() { # id status seconds detail
+  local d="${4:-}"; d="${d//$'\n'/ }"
+  RB_STEPS+=("$1:$2:$3:${d:0:300}")
+  rascal_rollback_publish running
+}
+
+rb_left() { echo $(( RB_START + ROLLBACK_MAX_SECONDS - $(rascal_uptime) )); }
+
 rascal_rollback() {
-  local reason="$1"
+  local reason="$1" t sta target_ch target_hw detail ok=1
   rascal_txn_read || { rascal_log "rollback: no open transaction"; return 0; }
+  RB_STEPS=(); RB_START="$(rascal_uptime)"
+  rascal_rollback_publish running "started ($reason)"
   rascal_log "rollback of $TXN_KIND $TXN_ID started ($reason, attempt $(( TXN_ATTEMPTS + 1 )))"
 
   if [[ "$TXN_KIND" == "wifi.connect" ]]; then
-    rascal_wpa disconnect >/dev/null 2>&1 || true
+    t="$(rascal_uptime)"
+    if timeout 10 wpa_cli -p "$WPA_CTRL" -i "$WIFI_IF" disconnect >/dev/null 2>&1; then rb_step wifi_disconnect ok $(( $(rascal_uptime) - t )) ""
+    else rb_step wifi_disconnect failed $(( $(rascal_uptime) - t )) "wpa_cli disconnect failed"; fi
     ip -4 addr flush dev "$WIFI_IF" scope global 2>/dev/null || true
+    t="$(rascal_uptime)"
+    detail="configuration unchanged"
     if [[ "$TXN_WIFI_BACKUP" =~ ^[0-9]{8}T[0-9]{6}$ && -f "$BACKUP_DIR/$TXN_WIFI_BACKUP.wpa.conf" ]]; then
-      cp -p "$BACKUP_DIR/$TXN_WIFI_BACKUP.wpa.conf" "$WPA_CONF"
+      cp -p "$BACKUP_DIR/$TXN_WIFI_BACKUP.wpa.conf" "$WPA_CONF"; detail="backup $TXN_WIFI_BACKUP restored"
     fi
-    rascal_wpa reconfigure >/dev/null 2>&1 || systemctl restart "$WIFI_SERVICE" || true
+    if timeout 15 wpa_cli -p "$WPA_CTRL" -i "$WIFI_IF" reconfigure 2>/dev/null | grep -q OK || timeout 60 systemctl restart "$WIFI_SERVICE" 8>&-; then
+      rb_step wifi_restore ok $(( $(rascal_uptime) - t )) "$detail"
+    else
+      rb_step wifi_restore failed $(( $(rascal_uptime) - t )) "reconfigure failed ($detail)"; ok=0
+    fi
   fi
 
   if [[ "$TXN_KIND" == "ap.config" && "$TXN_AP_BACKUP" =~ ^[0-9]{8}T[0-9]{6}$ && -f "$BACKUP_DIR/$TXN_AP_BACKUP.hostapd.conf" ]]; then
     cp -p "$BACKUP_DIR/$TXN_AP_BACKUP.hostapd.conf" "$HOSTAPD_CONF"
     [[ -f "$BACKUP_DIR/$TXN_AP_BACKUP.dnsmasq.conf" ]] && cp -p "$BACKUP_DIR/$TXN_AP_BACKUP.dnsmasq.conf" "$DNSMASQ_CONF"
+    rb_step ap_restore ok 0 "backup $TXN_AP_BACKUP restored"
   fi
 
-  if rascal_valid_channel "$TXN_PREV_CHANNEL" "$TXN_PREV_HW_MODE"; then
-    rascal_override_write "$TXN_PREV_CHANNEL" "$TXN_PREV_HW_MODE" 300
-    rascal_apply_channel "$TXN_PREV_CHANNEL" "$TXN_PREV_HW_MODE"
+  # Target channel: the previous one if the AP may still use it, else the last verified safe one.
+  target_ch="$(rascal_get_kv "$HOSTAPD_CONF" channel)"; target_hw="$(rascal_get_kv "$HOSTAPD_CONF" hw_mode)"
+  if rascal_valid_channel "$TXN_PREV_CHANNEL" "$TXN_PREV_HW_MODE"; then target_ch="$TXN_PREV_CHANNEL"; target_hw="$TXN_PREV_HW_MODE"; fi
+  if rascal_ap_channel_allowed "$target_ch" "$target_hw"; then
+    detail="channel $target_ch"
+  else
+    detail="channel $target_ch not allowed ($AP_DENY_REASON)"
+    rascal_safe_channel; target_ch="$SAFE_CH"; target_hw="$SAFE_HW"; detail+="; safe channel $target_ch"
   fi
-  systemctl restart "$AP_SERVICE" || true
-  rascal_ap_recover || true
+  rascal_override_write "$target_ch" "$target_hw" 300
+  rascal_apply_channel "$target_ch" "$target_hw"
+  rb_step ap_channel ok 0 "$detail"
+
+  t="$(rascal_uptime)"
+  if rascal_ap_health && [[ "${H_CHANNEL:-}" == "$target_ch" ]]; then
+    rb_step ap_start skipped 0 "already AP-ENABLED on channel $target_ch"
+  elif (( $(rb_left) <= 0 )); then
+    rb_step ap_start skipped 0 "rollback deadline reached"; ok=0
+  elif rascal_ap_restart_tracked "$target_ch"; then
+    rb_step ap_start ok $(( $(rascal_uptime) - t )) "AP-ENABLED on channel $target_ch (${AP_PHASES:-})"
+  else
+    detail="${AP_FAIL:-failed} (${AP_PHASES:-no hostapd state})"
+    if [[ -n "${AP_FALLBACK_CH:-}" ]]; then
+      rb_step ap_start ok $(( $(rascal_uptime) - t )) "channel $target_ch: $detail; AP-ENABLED on fallback channel $AP_FALLBACK_CH"
+    elif rascal_ap_fallback_safe "${AP_FAIL:-rollback}" && rascal_ap_restart_tracked "$SAFE_CH"; then
+      rb_step ap_start ok $(( $(rascal_uptime) - t )) "channel $target_ch: $detail; AP-ENABLED on safe channel $SAFE_CH"
+    else
+      rb_step ap_start failed $(( $(rascal_uptime) - t )) "$detail"; ok=0
+    fi
+  fi
+
+  t="$(rascal_uptime)"
+  if rascal_ap_recover; then rb_step local_access ok $(( $(rascal_uptime) - t )) "AP address and DHCP up on channel ${H_CHANNEL:-?}"
+  else rb_step local_access failed $(( $(rascal_uptime) - t )) "${H_ISSUES% }"; ok=0; fi
 
   # Only now let wlan0 reconnect: the AP is back on the previous channel.
-  [[ "$TXN_KIND" == "wifi.connect" ]] && { rascal_wpa reconnect >/dev/null 2>&1 || true; }
+  if [[ "$TXN_KIND" == "wifi.connect" ]]; then
+    t="$(rascal_uptime)"
+    timeout 10 wpa_cli -p "$WPA_CTRL" -i "$WIFI_IF" reconnect >/dev/null 2>&1 || true
+    local i; for (( i = 0; i < 30 && $(rb_left) > 0; i++ )); do rascal_sta_channel >/dev/null && break; sleep 1; done
+    if sta="$(rascal_sta_channel)"; then rb_step wifi_reconnect ok $(( $(rascal_uptime) - t )) "station on channel $sta"
+    else rb_step wifi_reconnect ok $(( $(rascal_uptime) - t )) "no station connection (valid result when none existed or the previous network is out of reach)"; fi
+  fi
 
-  if rascal_wait_ap_healthy 20; then
-    # The station may re-associate a little later; if it does, the radio follows it. Report and
-    # sync the configuration so hostapd-ap0.conf / state match the physical channel.
-    if [[ "$TXN_KIND" == "wifi.connect" ]]; then
-      local i
-      for (( i = 0; i < 30; i++ )); do rascal_sta_channel >/dev/null && break; sleep 1; done
-      rascal_ap_health || true
-    fi
+  t="$(rascal_uptime)"
+  if (( ok )) && rascal_wait_ap_healthy 20; then
+    rascal_ap_health || true
     (( H_DRIFT )) && rascal_sync_channel_config || true
     rascal_override_clear
+    rb_step guard_verify ok $(( $(rascal_uptime) - t )) "local access verified on channel ${H_CHANNEL:-?}"
     rascal_txn_clear
-    if sta="$(rascal_sta_channel)"; then
-      rascal_log "rollback of $TXN_KIND $TXN_ID completed and verified (AP radio channel ${H_CHANNEL:-?}, station on channel $sta)"
-    else
-      rascal_log "rollback of $TXN_KIND $TXN_ID completed and verified (AP radio channel ${H_CHANNEL:-?}, no station connection)"
-    fi
+    rascal_rollback_publish verified "rollback completed and verified (AP radio channel ${H_CHANNEL:-?})"
+    rascal_log "rollback of $TXN_KIND $TXN_ID completed and verified (AP radio channel ${H_CHANNEL:-?}, station ${sta:-none})"
     return 0
   fi
+  rascal_ap_health || true
+  rb_step guard_verify failed $(( $(rascal_uptime) - t )) "${H_ISSUES% }"
   rascal_txn_write "$TXN_KIND" "$TXN_ID" "$TXN_DEADLINE" "${TXN_WIFI_BACKUP:--}" "${TXN_AP_BACKUP:--}" "${TXN_PREV_CHANNEL:--}" "${TXN_PREV_HW_MODE:--}" "$(( TXN_ATTEMPTS + 1 ))" "$TXN_BOOT_ID"
+  rascal_rollback_publish failed "not verified: ${H_ISSUES% } — the guard keeps retrying"
   rascal_log "rollback of $TXN_KIND $TXN_ID NOT verified: ${H_ISSUES% } — will retry"
   return 1
 }

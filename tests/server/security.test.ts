@@ -61,16 +61,45 @@ describe('LoginRateLimiter', () => {
 
 describe('domain rules', () => {
   it('computes AP channel impact for a single radio from the hardware capabilities', () => {
-    const caps = (profile: 'bcm43455' | 'no-dfs') => {
+    const caps = (profile: 'bcm43455' | 'no-dfs', experimental = true) => {
       const r = buildMockRadio(profile);
-      return { phy: 'phy0', country: r.country, dfsRegion: r.dfsRegion, dfsOffload: r.dfsOffload, channelSwitch: true, maxConcurrentChannels: 1, mode: 'shared' as const, dfsMaxCacSeconds: 120, channels: buildChannels(r.channels, { dfsOffload: r.dfsOffload, country: r.country, dfsMaxCacSeconds: 120 }), detectedAt: '', source: 'mock' as const };
+      const regulatory = {
+        global: { alpha2: 'TR', dfsRegion: 'DFS-ETSI', kind: 'country' as const },
+        phy: null,
+        configuredCountry: 'TR',
+        matchesConfigured: true,
+        countryIeSuspected: false,
+        note: null,
+        history: [],
+      };
+      const policy = { dfsOffload: r.dfsOffload, country: r.country, dfsMaxCacSeconds: 120, dfsExperimental: experimental, regulatory, quarantine: [] };
+      return {
+        phy: 'phy0',
+        country: r.country,
+        dfsRegion: r.dfsRegion,
+        dfsOffload: r.dfsOffload,
+        dfsOffloadVerified: null,
+        dfsExperimental: experimental,
+        regulatory,
+        quarantine: [],
+        lastApStart: null,
+        channelSwitch: true,
+        maxConcurrentChannels: 1,
+        mode: 'shared' as const,
+        dfsMaxCacSeconds: 120,
+        channels: buildChannels(r.channels, policy),
+        detectedAt: '',
+        source: 'mock' as const,
+      };
     };
     const ap = { channel: 6, band: '2.4GHz' as const };
     const dfs = caps('bcm43455');
     expect(computeApImpact(6, '2.4GHz', ap, dfs)).toBe('none');
     expect(computeApImpact(1, '2.4GHz', ap, dfs)).toBe('channel-change');
     expect(computeApImpact(36, '5GHz', ap, dfs)).toBe('band-change');
-    expect(computeApImpact(100, '5GHz', ap, dfs)).toBe('band-change'); // DFS with offload: allowed (after CAC)
+    expect(computeApImpact(100, '5GHz', ap, dfs)).toBe('band-change'); // DFS opt-in with offload: allowed (after CAC)
+    expect(computeApImpact(100, '5GHz', ap, caps('bcm43455', false))).toBe('unsupported'); // 1.1.3 default: DFS off
+    expect(computeApImpact(36, '5GHz', ap, caps('bcm43455', false))).toBe('band-change'); // non-DFS 5 GHz unaffected
     expect(computeApImpact(100, '5GHz', ap, caps('no-dfs'))).toBe('unsupported'); // no radar detection for the AP
     expect(computeApImpact(144, '5GHz', ap, dfs)).toBe('unsupported'); // disabled in TR
     expect(computeApImpact(37, '6GHz', ap, dfs)).toBe('unsupported');

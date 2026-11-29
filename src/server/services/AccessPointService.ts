@@ -268,6 +268,32 @@ export class AccessPointService {
     return this.provider.clearChannelOverride();
   }
 
+  /** Manually lift a DFS quarantine (audited). Never touches regulatory or radar settings. */
+  async clearDfsQuarantine(channel: number | 'all', actor: ActorContext): Promise<void> {
+    if (channel !== 'all' && (!Number.isInteger(channel) || channel < 36 || channel > 165)) throw Errors.validation('Invalid channel');
+    const holder = this.lock.holder(NETWORK_LOCK);
+    if (holder) throw Errors.operationInProgress(holder);
+    await this.provider.clearDfsQuarantine(channel);
+    this.audit.record('ap.dfs.quarantine_cleared', actor, null, { channel });
+  }
+
+  listDiagnostics(): Promise<{ name: string; sizeBytes: number | null }[]> {
+    return this.provider.listDiagnostics();
+  }
+
+  async readDiagnostic(name: string, actor: ActorContext): Promise<string> {
+    if (!/^[0-9]{8}T[0-9]{6}-[a-z0-9_-]{1,40}\.txt$/.test(name)) throw Errors.validation('Invalid diagnostic name');
+    const text = await this.provider.readDiagnostic(name);
+    this.audit.record('ap.diagnostics.read', actor, null, { name });
+    return text;
+  }
+
+  async collectDiagnostics(actor: ActorContext): Promise<{ name: string | null }> {
+    const name = await this.provider.collectDiagnostics('manual');
+    this.audit.record('ap.diagnostics.collected', actor, null, { name });
+    return { name };
+  }
+
   async updateConfig(req: AccessPointConfigUpdateRequest, actor: ActorContext): Promise<ApConfigChangeResultDto> {
     if (this.pendingChange()) throw Errors.conflict('A previous access point change is waiting for confirmation. Confirm or revert it first.');
 

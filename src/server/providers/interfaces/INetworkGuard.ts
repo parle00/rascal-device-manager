@@ -27,12 +27,39 @@ export interface PendingGuardTransaction extends Omit<GuardTransaction, 'timeout
   fromPreviousBoot: boolean;
 }
 
+/** One step of the guard's own rollback (as reported in /run/rascal-helper/rollback.status). */
+export interface GuardRollbackStep {
+  id: string;
+  status: 'ok' | 'failed' | 'timeout' | 'skipped' | 'running';
+  durationMs: number | null;
+  detail: string | null;
+}
+
+export interface GuardRollbackResult {
+  ok: boolean;
+  detail: string;
+  steps: GuardRollbackStep[];
+  /** The guard rollback is still running in the background (the caller stopped waiting). */
+  stillRunning?: boolean;
+}
+
+export interface GuardRollbackOptions {
+  /** How long the caller waits for the result (the guard itself is not interrupted). */
+  timeoutMs?: number;
+  /** Short token logged by the guard, e.g. "connect-failed". */
+  reason?: string;
+  onProgress?: (steps: GuardRollbackStep[]) => void;
+}
+
 export interface INetworkGuard {
   initialize(): Promise<void>;
   dispose(): Promise<void>;
   begin(txn: GuardTransaction): Promise<void>;
   end(id: string): Promise<void>;
   pending(): Promise<PendingGuardTransaction | null>;
-  /** Runs the guard's own rollback now, independent of the services' rollback logic. */
-  rollbackNow(): Promise<{ ok: boolean; detail: string }>;
+  /**
+   * Runs the guard's own rollback now, independent of the services' rollback logic. On Linux it
+   * runs as its own systemd unit (survives a panel crash/restart); the caller polls its progress.
+   */
+  rollbackNow(options?: GuardRollbackOptions): Promise<GuardRollbackResult>;
 }

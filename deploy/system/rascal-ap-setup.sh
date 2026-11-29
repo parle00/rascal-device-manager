@@ -13,6 +13,12 @@
 #                           at boot, wait up to STA_WAIT_SECONDS for wlan0 to associate
 #   3. saved default      — last channel explicitly chosen in the panel's AP settings
 #   4. DEFAULT_CHANNEL    — 6 (2.4 GHz): standalone AP without external Wi-Fi
+#
+# Then the decision is checked (1.1.3): a channel the AP may not use right now (regulatory state,
+# DFS policy/quarantine) or one whose start already failed this boot (DFS: once, others: twice) is
+# refused, and the last verified safe channel is used instead. This prevents systemd's Restart=
+# from retrying the same failing DFS channel for minutes. A station on a refused channel is
+# disconnected: the single radio cannot serve both, and local access has priority.
 # =============================================================================
 set -euo pipefail
 source /usr/local/lib/rascal-device-manager/rascal-common.sh
@@ -53,14 +59,32 @@ else
 fi
 
 rascal_valid_channel "$channel" "$hw" || { channel=6; hw=g; source_=fallback; }
-# Hardware/regulatory check (DFS: radar offload, DFS state, CAC limit, country code). Never force a
-# channel the AP may not use — local access matters more than following the station.
+fallback_from=""; fallback_reason=""
+failures="$(rascal_start_failures_get "$channel")"
+refuse=""
 if ! rascal_ap_channel_allowed "$channel" "$hw"; then
-  rascal_log "channel $channel ($hw) not allowed for the AP: $AP_DENY_REASON — using channel $DEFAULT_CHANNEL"
-  channel="$DEFAULT_CHANNEL"; hw="$DEFAULT_HW_MODE"; source_=fallback
+  refuse="$AP_DENY_REASON"; fallback_reason=not_allowed
+elif rascal_is_dfs_channel "$channel" "$hw" && (( failures >= 1 )); then
+  refuse="AP start already failed on DFS channel $channel (${START_LAST_FAIL:-failed})"; fallback_reason="${START_LAST_FAIL:-start_failed}"
+elif (( failures >= 2 )); then
+  refuse="$failures failed AP starts on channel $channel (${START_LAST_FAIL:-failed})"; fallback_reason="${START_LAST_FAIL:-start_failed}"
+fi
+if [[ -n "$refuse" ]]; then
+  rascal_safe_channel
+  rascal_log "channel $channel ($hw, source=$source_) refused: $refuse — using the last verified safe channel $SAFE_CH"
+  [[ "$source_" == "override" ]] && rascal_override_clear
+  if [[ "$source_" == "sta" ]]; then
+    rascal_log "disconnecting $WIFI_IF: the access point cannot follow it to channel $channel"
+    rascal_wpa disconnect >/dev/null 2>&1 || true
+  fi
+  fallback_from="$channel"
+  channel="$SAFE_CH"; hw="$SAFE_HW"; source_=fallback
 fi
 rascal_apply_channel "$channel" "$hw"
 rascal_write_kv_file "$CHANNEL_STATE_FILE" 0644 "CHANNEL=$channel" "HW_MODE=$hw" "SOURCE=$source_" "AT_MONO=$uptime_s"
 # A fresh start makes the configuration authoritative again: forget any pending drift.
 rm -f "$DRIFT_FILE"
-rascal_log "AP channel $channel (hw_mode=$hw) source=$source_"
+AS_CHANNEL="$channel"; AS_HW="$hw"; AS_RESULT=starting; AS_START_MONO="$uptime_s"
+AS_FALLBACK_FROM="$fallback_from"; AS_FALLBACK_REASON="$fallback_reason"; AP_PHASE=""; AP_PHASES=""
+rascal_ap_start_status
+rascal_log "AP channel $channel (hw_mode=$hw) source=$source_${fallback_from:+ (fallback from $fallback_from: $fallback_reason)}"

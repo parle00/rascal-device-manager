@@ -58,13 +58,42 @@ describe('connection progress steps', () => {
     expect(steps.every((s) => s.state === 'done')).toBe(true);
   });
 
-  it('marks the last rollback step as failed when the rollback was not verified', () => {
+  it('never shows unverified rollback steps as succeeded (operations without step results)', () => {
     const failed = { ...op('failed', 'incorrect_password', ['connecting', 'incorrect_password', 'rolling_back', 'restoring_wifi', 'verifying_rollback', 'guard_rollback', 'incorrect_password']) };
     failed.result = { rollbackVerified: false } as never;
     const rb = deriveRollbackSteps(failed as never);
-    expect(rb.map((s) => `${s.stage}:${s.state}`)).toEqual(['rolling_back:done', 'restoring_wifi:done', 'verifying_rollback:done', 'guard_rollback:failed']);
+    // 1.1.2 showed green ticks here although the rollback failed; the real per-step result is unknown.
+    expect(rb.map((s) => `${s.stage}:${s.state}`)).toEqual(['rolling_back:unknown', 'restoring_wifi:unknown', 'verifying_rollback:unknown', 'guard_rollback:failed']);
     failed.result = { rollbackVerified: true } as never;
     expect(deriveRollbackSteps(failed as never).every((s) => s.state === 'done')).toBe(true);
+  });
+
+  it('shows the reported outcome of every rollback step: ok, failed, timeout, skipped, recovered', () => {
+    const failed = { ...op('failed', 'channel_alignment_failed', ['aligning_channel', 'channel_alignment_failed', 'rolling_back', 'restoring_ap', 'guard_rollback', 'channel_alignment_failed']) };
+    const step = (id: string, status: string, source = 'panel') => ({ id, label: id, status, detail: status === 'ok' ? null : `${id} ${status}`, durationMs: 1, source });
+    failed.result = {
+      rollbackVerified: false,
+      rollbackSteps: [
+        step('disconnect_target', 'ok'),
+        step('restore_ap', 'timeout'),
+        step('restore_wifi', 'skipped'),
+        step('verify', 'skipped'),
+        step('guard_rollback', 'failed', 'guard'),
+        step('ap_start', 'failed', 'guard'),
+        step('later_recovery', 'recovered', 'guard'),
+      ],
+    } as never;
+    const rb = deriveRollbackSteps(failed as never);
+    expect(rb.map((s) => `${s.stage}:${s.state}`)).toEqual([
+      'disconnect_target:done',
+      'restore_ap:timeout',
+      'restore_wifi:skipped',
+      'verify:skipped',
+      'guard_rollback:failed',
+      'ap_start:failed',
+      'later_recovery:recovered',
+    ]);
+    expect(rb.find((s) => s.stage === 'restore_ap')!.detail).toBe('restore_ap timeout');
   });
 });
 

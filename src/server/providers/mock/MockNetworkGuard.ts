@@ -1,5 +1,5 @@
 import type { ApHealthState } from '@shared/types';
-import type { GuardTransaction, INetworkGuard, PendingGuardTransaction } from '../interfaces';
+import type { GuardRollbackOptions, GuardRollbackResult, GuardRollbackStep, GuardTransaction, INetworkGuard, PendingGuardTransaction } from '../interfaces';
 import type { MockAccessPointProvider } from './MockAccessPointProvider';
 import type { MockEnvironment } from './MockEnvironment';
 import type { MockWifiProvider } from './MockWifiProvider';
@@ -28,7 +28,7 @@ export interface MockGuardState {
  */
 export class MockNetworkGuard implements INetworkGuard {
   private timer: NodeJS.Timeout | null = null;
-  private running: Promise<{ ok: boolean; detail: string }> | null = null;
+  private running: Promise<GuardRollbackResult> | null = null;
   readonly status: MockGuardState = { state: 'healthy', detail: '', driftSinceMono: null, lastRestartMono: null, failedRecoveries: 0 };
 
   constructor(
@@ -134,36 +134,66 @@ export class MockNetworkGuard implements INetworkGuard {
     this.status.detail = detail;
   }
 
-  rollbackNow(): Promise<{ ok: boolean; detail: string }> {
-    this.running ??= this.env.withNetworkLock(() => this.doRollback()).finally(() => {
+  /** Like the real guard: an independent run with its own step reporting (rollback.status). */
+  rollbackNow(options: GuardRollbackOptions = {}): Promise<GuardRollbackResult> {
+    this.running ??= this.env.withNetworkLock(() => this.doRollback(options)).finally(() => {
       this.running = null;
     });
     return this.running;
   }
 
-  private async doRollback(): Promise<{ ok: boolean; detail: string }> {
+  private async doRollback(options: GuardRollbackOptions): Promise<GuardRollbackResult> {
     const txn = this.env.txn;
-    if (!txn) return { ok: true, detail: 'No pending transaction' };
+    if (!txn) return { ok: true, detail: 'No pending transaction', steps: [] };
     this.env.log('rascal-network-guard', 'warn', `Rolling back ${txn.kind} transaction ${txn.id}`);
     this.env.mark('guard:rollback');
-    try {
-      if (txn.kind === 'wifi.connect') await this.wifi.abort();
-      if (txn.kind === 'ap.config' && txn.apBackupId) {
-        await this.ap.restore({ id: txn.apBackupId, createdAt: '' });
-      } else if (txn.previousChannel && txn.previousBand) {
-        await this.ap.setChannel(txn.previousChannel, txn.previousBand, { override: true, ttlSeconds: 300 });
+    const steps: GuardRollbackStep[] = [];
+    const step = async (id: string, fn: () => Promise<string | null | void>): Promise<boolean> => {
+      const t0 = this.env.clock.monoNow();
+      steps.push({ id, status: 'running', durationMs: null, detail: null });
+      options.onProgress?.([...steps]);
+      const cur = steps[steps.length - 1]!;
+      try {
+        const detail = await fn();
+        Object.assign(cur, { status: 'ok', detail: detail ?? null, durationMs: Math.round(this.env.clock.monoNow() - t0) });
+        return true;
+      } catch (err) {
+        Object.assign(cur, { status: 'failed', detail: (err as Error).message, durationMs: Math.round(this.env.clock.monoNow() - t0) });
+        return false;
+      } finally {
+        options.onProgress?.([...steps]);
       }
-      if (txn.kind === 'wifi.connect') await this.wifi.restoreFromBackup(txn.wifiBackupId, txn.previousSsid);
+    };
+    let ok = true;
+    if (txn.kind === 'wifi.connect') ok = (await step('wifi_disconnect', () => this.wifi.abort())) && ok;
+    if (txn.kind === 'ap.config' && txn.apBackupId) {
+      ok = (await step('ap_restore', () => this.ap.restore({ id: txn.apBackupId!, createdAt: '' }))) && ok;
+    } else if (txn.previousChannel && txn.previousBand) {
+      // A previous channel that is no longer allowed (quarantine, regulatory) → the safe channel.
+      const allowed = this.env.apChannelAllowed(txn.previousChannel, txn.previousBand);
+      const target = allowed.ok ? { channel: txn.previousChannel, band: txn.previousBand } : this.env.safeChannel();
+      ok =
+        (await step('ap_channel', async () => {
+          await this.ap.setChannel(target.channel, target.band, { override: true, ttlSeconds: 300 });
+          return allowed.ok ? `channel ${target.channel}` : `previous channel ${txn.previousChannel} not allowed (${allowed.reason}); safe channel ${target.channel}`;
+        })) && ok;
+    }
+    if (txn.kind === 'wifi.connect') ok = (await step('wifi_restore', () => this.wifi.restoreFromBackup(txn.wifiBackupId, txn.previousSsid))) && ok;
+    const local = await step('local_access', async () => {
       await this.ap.ensureUp();
       const health = await this.ap.getHealth();
       if (!health.healthy) throw new Error(health.issues.join('; '));
+      return `AP on channel ${health.radioChannel ?? '?'}`;
+    });
+    ok = ok && local;
+    if (ok) {
       await this.ap.clearChannelOverride();
       this.env.txn = null;
       this.env.log('rascal-network-guard', 'info', 'Rollback completed and verified');
-      return { ok: true, detail: 'Guard rollback completed' };
-    } catch (err) {
-      this.env.log('rascal-network-guard', 'error', `Rollback failed: ${(err as Error).message}`);
-      return { ok: false, detail: (err as Error).message };
+      return { ok: true, detail: 'Guard rollback completed and verified', steps };
     }
+    const failed = steps.filter((s) => s.status !== 'ok').map((s) => `${s.id}: ${s.detail}`).join('; ');
+    this.env.log('rascal-network-guard', 'error', `Rollback failed: ${failed}`);
+    return { ok: false, detail: failed, steps };
   }
 }

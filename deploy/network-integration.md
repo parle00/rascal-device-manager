@@ -160,6 +160,28 @@ Tek radyolu çipte (`brcmfmac`) `ap0` ve `wlan0` aynı anda farklı kanallarda �
 * Bazı sürücülerde STA'nın farklı kanala bağlanması AP'yi otomatik düşürür; bu durumda helper'daki `ap-set-channel` sırası (önce AP, sonra STA) korunmalıdır.
 * 5 GHz AP için hostapd yapılandırmasında `country_code`, `ieee80211d=1`, `hw_mode=a` ve uygun `ht_capab/vht` ayarları gerekebilir. Güvenilirlik için STA ağlarının 2.4 GHz'de tutulması önerilir.
 
+### 7.0 1.1.3 özeti: DFS deneysel, regülasyon izlenir, aşamalar ayrı
+
+- **DFS AP için varsayılan olarak kapalıdır.** Açmak için iki anahtar birlikte gerekir: `rascal.env` → `WIFI_DFS_EXPERIMENTAL=true` ve `helper.conf` → `ALLOW_DFS=experimental`. 1.1.2'deki `auto` değeri artık `false` sayılır. Gerçek Pi 4'te `DFS_OFFLOAD` ilan edildiği halde hostapd `COUNTRY_UPDATE`'te kaldı.
+- **Regülasyon:** `iw reg get` global ve phy alanlarıyla okunur. 00 = world, 98 = kesişim (kullanıcı ayarı × country IE), 99 = sürücü alanı. DFS için global alan `country_code` ile aynı ülke olmalı, bir DFS bölgesi taşımalı ve phy alanı 98 olmamalı. Upstream modemin country IE'si (ör. Kablonet → CN) kanalları kapatabilir; panel bunu gösterir, **ülke kodunu asla zorlamaz**.
+- **Kanal izni şu anlarda yeniden doğrulanır:** plan, AP geçişinden hemen önce, STA bağlandıktan sonra, helper'da (her `ap-set-channel`) ve `rascal-ap-setup.sh`'de.
+- **hostapd aşamaları** `rascal_ap_wait_enabled` ile izlenir: `COUNTRY_UPDATE` ≤ `COUNTRY_UPDATE_TIMEOUT`, `DFS` ≤ CAC + `CAC_MARGIN_SECONDS`, ardından `ENABLED`. Yalnızca `state=ENABLED` başarıdır; `iw type AP` yedeği yoktur.
+- **Başarısız başlangıçta:**
+  - `rascal-ap-ready.sh` adres atamadan `exit 1` döner.
+  - Hata sayılır (`/run/rascal-helper/ap-start-failures`); DFS kanalı karantinaya alınır (`/var/lib/rascal-helper/dfs-quarantine`, 1 sa ×4, en çok 24 sa).
+  - Teşhis paketi `/var/lib/rascal-helper/diag/` altına yazılır.
+  - systemd yeniden başlatınca `rascal-ap-setup.sh` başarısız kanalı reddeder (DFS: 1, diğer: 2 hata) ve son doğrulanmış güvenli kanala döner (`/var/lib/rascal-helper/ap-last-good.nondfs`, yoksa `DEFAULT_CHANNEL`). O kanaldaki STA bağlantısı kesilir.
+- **Panelin okuduğu durum dosyaları** (herkese okunur, sır içermez):
+  - `/run/rascal-helper/ap-start.status`: son başlangıç, aşamalar, hata, teşhis paketi
+  - `/run/rascal-helper/dfs.status`: politika, karantina, doğrulanmış DFS kanalı
+  - `/run/rascal-helper/rollback.status`: guard rollback adımları
+- **Helper süre sınırı:**
+  - `rascal-helper --timeout <sn> <komut>` komutu ayrı bir süreç grubunda (`setsid`) çalıştırır.
+  - Süre dolunca veya SIGTERM gelince önce grubu durdurur; kilit ondan sonra serbest kalır.
+  - Kilit en fazla süre sınırının üçte biri kadar beklenir. Meşgulse `exit 75` ve `holder=…` döner (`/run/rascal-helper/network.lock.owner`).
+  - AP restart'ları `systemctl restart --no-block` ve aşama takibiyle yapılır.
+- **Bağımsız rollback:** helper `txn-rollback-request` → `systemd-run` → `rascal-network-guard rollback <neden>`. Rollback panelden bağımsız, `ROLLBACK_MAX_SECONDS` ile sınırlıdır ve adım sonuçlarını raporlar.
+
 ### 7.1 DFS / 5 GHz yetenek kontrolü (1.1.2)
 
 Karar sabit listeye değil, cihazın kendi bildirdiğine dayanır:
@@ -315,6 +337,8 @@ Linux provider'ları geliştirme ortamında çalıştırılmadı. Çıktı ayrı
 - [ ] (1.1.2) Kanal 100'de AP + STA: CAC sonrası `AP-ENABLED`, istemciler 5 GHz AP'ye bağlanabiliyor (bkz. `MIGRATION-1.1.2.md` §7).
 - [ ] (1.1.2) Servis kullanıcısının `wpa_cli`/`hostapd_cli` ile doğrudan durum okuyabildiği (okuyamazsa helper'a düşülür, işlev kaybı yok).
 - [ ] (1.1.2) `chronyc online/refresh/burst` helper üzerinden çalışıyor; NTS kaynakları değişmiyor.
+- [ ] (1.1.3) Helper `--timeout` sonrası süreç grubu tamamen duruyor, ağ kilidi serbest kalıyor; `systemd-run` ile başlatılan bağımsız rollback panel yeniden başlasa da tamamlanıyor.
+- [ ] (1.1.3) Başarısız AP başlangıcında ready script `exit 1` veriyor ve setup script güvenli kanala dönüyor (restart döngüsü yok).
 
 ## 11. Sorun giderme
 

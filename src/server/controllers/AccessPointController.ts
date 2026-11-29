@@ -23,4 +23,15 @@ export class AccessPointController {
     await this.ap.revert(actorOf(req));
     ok(res, { reverted: true });
   };
+
+  clearQuarantine = async (req: Request, res: Response) => {
+    const raw = (req.body as { channel?: unknown } | undefined)?.channel;
+    const channel = raw === 'all' ? 'all' : Number(raw);
+    await this.ap.clearDfsQuarantine(channel, actorOf(req));
+    ok(res, { cleared: channel });
+  };
+
+  diagnostics = async (_req: Request, res: Response) => ok(res, await this.ap.listDiagnostics());
+  diagnostic = async (req: Request, res: Response) => ok(res, { name: req.params.name, text: await this.ap.readDiagnostic(String(req.params.name), actorOf(req)) });
+  collectDiagnostics = async (req: Request, res: Response) => ok(res, await this.ap.collectDiagnostics(actorOf(req)));
 }

@@ -1,4 +1,4 @@
-import type { ApBand, ApChannelImpact, RadioCapabilitiesDto, RadioChannelDto, WifiBand } from '@shared/types';
+import type { ApBand, ApChannelImpact, RadioCapabilitiesDto, RadioChannelDto, RegulatoryInfoDto, RegulatoryKind, WifiBand } from '@shared/types';
 
 /**
  * Channel policy for the shared radio (AP + STA). Pure and unit tested.
@@ -13,7 +13,41 @@ import type { ApBand, ApChannelImpact, RadioCapabilitiesDto, RadioChannelDto, Wi
  *                                                "unavailable" (recent radar: non-occupancy
  *                                                period) and a CAC no longer than the limit
  * Regulatory and radar protections are never bypassed; the AP waits for the full CAC.
+ *
+ * 1.1.3 (findings on the Raspberry Pi 4 / BCM4345/6): an advertised DFS_OFFLOAD is not proof that
+ * DFS works — hostapd stayed in COUNTRY_UPDATE and never completed a CAC. DFS for the AP is
+ * therefore an explicit experimental opt-in and additionally requires a consistent regulatory
+ * domain: a real country (not 98 = intersected / 99 = driver / 00 = world) equal to the configured
+ * country_code, with a DFS region. Failed DFS channels are quarantined. Non-DFS channels only
+ * follow the kernel's channel flags.
  */
+
+export function classifyAlpha2(alpha2: string | null | undefined): RegulatoryKind {
+  if (!alpha2) return 'unknown';
+  if (alpha2 === '00') return 'world';
+  if (alpha2 === '98') return 'intersected';
+  if (alpha2 === '99') return 'driver';
+  return /^[A-Z]{2}$/.test(alpha2) ? 'country' : 'unknown';
+}
+
+/** Why the regulatory state does not allow a DFS access point (null = consistent). */
+export function dfsRegulatoryProblem(reg: RegulatoryInfoDto): string | null {
+  const g = reg.global;
+  if (!g) return 'The regulatory domain could not be read.';
+  if (g.kind === 'intersected') {
+    return 'The regulatory domain is an intersection of conflicting settings (code 98, usually the configured country combined with the country announced by the upstream router). DFS is not allowed in this state.';
+  }
+  if (g.kind === 'world') return 'The world regulatory domain (00) is active; DFS needs a country.';
+  if (g.kind !== 'country') return `The regulatory domain ${g.alpha2} is not a country code.`;
+  if (reg.configuredCountry && g.alpha2 !== reg.configuredCountry) {
+    return `The regulatory domain is ${g.alpha2}${reg.countryIeSuspected ? ' (announced by the upstream router — country IE)' : ''}, but the access point is configured for ${reg.configuredCountry}. DFS is not used while they differ.`;
+  }
+  if (!g.dfsRegion || g.dfsRegion === 'DFS-UNSET') return `The regulatory domain ${g.alpha2} has no DFS region.`;
+  if (reg.phy?.kind === 'intersected') return 'The radio uses an intersected regulatory domain (98); DFS is not allowed in this state.';
+  return null;
+}
+
+type PolicyCaps = Pick<RadioCapabilitiesDto, 'dfsOffload' | 'country' | 'dfsMaxCacSeconds'> & Partial<Pick<RadioCapabilitiesDto, 'dfsExperimental' | 'regulatory' | 'quarantine'>>;
 
 export interface ChannelAssessment {
   impact: ApChannelImpact;
@@ -25,13 +59,31 @@ export interface ChannelAssessment {
   reason: string | null;
 }
 
-export function evaluateApChannel(ch: Omit<RadioChannelDto, 'band' | 'staAllowed' | 'apAllowed' | 'apReason'>, caps: Pick<RadioCapabilitiesDto, 'dfsOffload' | 'country' | 'dfsMaxCacSeconds'>): { apAllowed: boolean; apReason: string | null } {
+export function evaluateApChannel(ch: Omit<RadioChannelDto, 'band' | 'staAllowed' | 'apAllowed' | 'apReason'>, caps: PolicyCaps): { apAllowed: boolean; apReason: string | null } {
   const where = caps.country ? `regulatory domain ${caps.country}` : 'the regulatory domain';
-  if (ch.disabled) return { apAllowed: false, apReason: `Channel ${ch.channel} is disabled by ${where}.` };
+  if (ch.disabled) {
+    const ie = caps.regulatory?.countryIeSuspected ? ' (announced by the upstream router — country IE)' : '';
+    return { apAllowed: false, apReason: `Channel ${ch.channel} is disabled by ${where}${ie}.` };
+  }
   if (ch.radar) {
+    if (!caps.dfsExperimental) {
+      return {
+        apAllowed: false,
+        apReason: `Channel ${ch.channel} is a DFS (radar) channel. DFS for the local access point is experimental and disabled: on the test device (BCM4345/6) hostapd never completed the radar check although the driver advertises DFS offload.`,
+      };
+    }
     if (!caps.country || caps.country === '00') return { apAllowed: false, apReason: 'DFS channels need a country code; the world regulatory domain does not allow an access point here.' };
+    const regProblem = caps.regulatory ? dfsRegulatoryProblem(caps.regulatory) : null;
+    if (regProblem) return { apAllowed: false, apReason: regProblem };
     if (!caps.dfsOffload) {
       return { apAllowed: false, apReason: `Channel ${ch.channel} is a DFS (radar) channel. The access point would need radar detection, which this Wi-Fi driver does not provide (no DFS offload).` };
+    }
+    const q = caps.quarantine?.find((x) => x.channel === ch.channel);
+    if (q) {
+      return {
+        apAllowed: false,
+        apReason: `Channel ${ch.channel} is in quarantine for another ${Math.ceil(q.remainingSeconds / 60)} min after a failed access point start (${q.reason.replace(/_/g, ' ')}).`,
+      };
     }
     if (ch.dfsState === 'unavailable') {
       return { apAllowed: false, apReason: `Radar was detected recently on channel ${ch.channel}. It is blocked for the regulatory non-occupancy period (usually 30 minutes).` };
@@ -76,7 +128,7 @@ export function assessChannel(target: { channel: number; band: WifiBand; frequen
 }
 
 /** Builds the per-channel DTO list (apAllowed / apReason) from raw phy channel data. */
-export function buildChannels(raw: Omit<RadioChannelDto, 'band' | 'staAllowed' | 'apAllowed' | 'apReason'>[], caps: Pick<RadioCapabilitiesDto, 'dfsOffload' | 'country' | 'dfsMaxCacSeconds'>): RadioChannelDto[] {
+export function buildChannels(raw: Omit<RadioChannelDto, 'band' | 'staAllowed' | 'apAllowed' | 'apReason'>[], caps: PolicyCaps): RadioChannelDto[] {
   return raw.map((c) => {
     const band: WifiBand = c.frequencyMhz < 3000 ? '2.4GHz' : c.frequencyMhz < 5925 ? '5GHz' : '6GHz';
     const ap = evaluateApChannel(c, caps);

@@ -8,7 +8,9 @@
 #
 #   check     (timer) roll back an expired / previous-boot transaction; otherwise supervise
 #             local access (debounced channel-drift sync, rate-limited recovery)
-#   rollback  roll back the open transaction now (also used by `rascal-helper txn-rollback`)
+#   rollback [reason]  roll back the open transaction now. Started by `rascal-helper
+#             txn-rollback-request` as its own transient systemd unit (independent of the panel);
+#             progress and per-step results: /run/rascal-helper/rollback.status
 #   status    print AP health, guard state and transaction state
 #
 # Health states written to /run/rascal-helper/guard.state:
@@ -107,8 +109,13 @@ supervise() {
 case "$mode" in
   check)
     # Same lock as the helper: never act while the panel is changing the network.
-    rascal_lock 0 || exit 0
+    rascal_lock 0 "guard check" || exit 0
     rascal_txn_publish
+    rascal_dfs_publish
+    if [[ -n "${ALLOW_DFS_LEGACY_AUTO:-}" && ! -f "$RUN_DIR/legacy-auto.noted" ]]; then
+      rascal_log "note: ALLOW_DFS=auto (1.1.2) is no longer honoured; DFS for the AP stays off unless ALLOW_DFS=experimental"
+      : > "$RUN_DIR/legacy-auto.noted"
+    fi
     if rascal_txn_read; then
       if rascal_txn_expired; then
         if (( TXN_FROM_PREVIOUS_BOOT )); then reason="transaction from an earlier boot (interrupted by reboot / power loss)"
@@ -125,8 +132,14 @@ case "$mode" in
     fi
     ;;
   rollback)
-    rascal_lock 180 || rascal_die "could not acquire the network lock"
-    rascal_rollback "requested" ;;
+    reason="${2:-requested}"; [[ "$reason" =~ ^[a-z0-9-]{1,32}$ ]] || reason=requested
+    if ! rascal_lock 120 "guard rollback"; then
+      rascal_txn_read || true
+      RB_STEPS=(); RB_START="$(rascal_uptime)"
+      rascal_rollback_publish failed "network lock busy for 120 s: $LOCK_HOLDER — the guard timer retries"
+      rascal_die "could not acquire the network lock ($LOCK_HOLDER)"
+    fi
+    rascal_rollback "$reason" ;;
   status)
     status_report ;;
   *) rascal_die "usage: $0 check|rollback|status" ;;

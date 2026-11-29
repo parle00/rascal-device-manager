@@ -1,10 +1,10 @@
 import type { ApBand, ApCapabilitiesDto, ApHealthDto, ConnectedClientDto, RadioCapabilitiesDto } from '@shared/types';
-import { buildChannels } from '../../services/channelPolicy';
+import { buildChannels, classifyAlpha2 } from '../../services/channelPolicy';
 import { ipToInt, intToIp, channelToFrequency } from '@shared/network';
 import type { ApConfig } from '../../models';
 import { randomToken } from '../../utils/crypto';
 import { nowIso } from '../../utils/time';
-import type { ApBackup, ApRuntimeStatus, IAccessPointProvider, SetChannelOptions } from '../interfaces';
+import { ApStartFailure, apStartFailureText, type ApBackup, type ApRuntimeStatus, type IAccessPointProvider, type SetChannelOptions } from '../interfaces';
 import { MOCK_CLIENTS, type MockEnvironment } from './MockEnvironment';
 
 /** Simulates hostapd (ap0) + rascal-ap-setup/ready scripts + dnsmasq. Never touches the host. */
@@ -14,24 +14,58 @@ export class MockAccessPointProvider implements IAccessPointProvider {
   constructor(
     readonly env: MockEnvironment,
     interfaceName: string,
-    private readonly radioOptions: { dfsMaxCacSeconds: number; mode: 'shared' | 'dual' } = { dfsMaxCacSeconds: 120, mode: 'shared' },
+    private readonly radioOptions: { dfsMaxCacSeconds: number; mode: 'shared' | 'dual'; dfsExperimental?: boolean } = { dfsMaxCacSeconds: 120, mode: 'shared' },
   ) {
     this.interfaceName = interfaceName;
   }
 
   async getRadioCapabilities(): Promise<RadioCapabilitiesDto> {
     const r = this.env.radio;
-    const base = { dfsOffload: r.dfsOffload, country: r.country, dfsMaxCacSeconds: this.radioOptions.dfsMaxCacSeconds };
+    const reg = this.env.currentReg();
+    const quarantine = [...this.env.quarantine.entries()]
+      .map(([channel, q]) => ({ channel, reason: q.reason, remainingSeconds: Math.ceil(this.env.quarantineRemaining(channel) / 1000), count: q.count }))
+      .filter((q) => q.remainingSeconds > 0);
+    const regulatory = {
+      global: { alpha2: reg.global, dfsRegion: reg.globalDfs, kind: classifyAlpha2(reg.global) },
+      phy: { alpha2: reg.phy, dfsRegion: reg.phyDfs, kind: classifyAlpha2(reg.phy), selfManaged: false },
+      configuredCountry: this.env.configuredCountry,
+      matchesConfigured: reg.global === this.env.configuredCountry,
+      countryIeSuspected: reg.byCountryIe,
+      note: reg.byCountryIe
+        ? `The kernel uses ${reg.global}, announced by the upstream router (country IE), instead of the configured ${this.env.configuredCountry}. This is regulatory behaviour and is not overridden.`
+        : null,
+      history: this.env.regHistory,
+    };
+    const dfsExperimental = !!this.radioOptions.dfsExperimental && this.env.options.allowDfs;
+    const base = { dfsOffload: r.dfsOffload, country: reg.global, dfsMaxCacSeconds: this.radioOptions.dfsMaxCacSeconds, dfsExperimental, regulatory, quarantine };
+    const last = this.env.lastApStart;
     return {
       phy: 'phy0',
-      country: r.country,
-      dfsRegion: r.dfsRegion,
+      country: reg.global,
+      dfsRegion: reg.globalDfs,
       dfsOffload: r.dfsOffload,
+      dfsOffloadVerified: this.env.dfsVerified,
+      dfsExperimental,
+      regulatory,
+      quarantine,
+      lastApStart: last
+        ? {
+            channel: last.channel,
+            band: last.band,
+            result: last.result,
+            phase: last.phase,
+            failure: last.failure,
+            phases: last.phases,
+            diagnostic: last.diagnostic,
+            fallbackFrom: last.fallbackFrom,
+            ageSeconds: Math.round((this.env.clock.monoNow() - last.atMono) / 1000),
+          }
+        : null,
       channelSwitch: r.channelSwitch,
       maxConcurrentChannels: this.radioOptions.mode === 'dual' ? 2 : r.maxConcurrentChannels,
       mode: this.radioOptions.mode,
       dfsMaxCacSeconds: this.radioOptions.dfsMaxCacSeconds,
-      channels: buildChannels(r.channels.map((c) => ({ ...c })), base),
+      channels: buildChannels(this.env.effectiveChannels().map((c) => ({ ...c })), base),
       detectedAt: nowIso(),
       source: 'mock',
     };
@@ -64,15 +98,18 @@ export class MockAccessPointProvider implements IAccessPointProvider {
   }
 
   async getHealth(): Promise<ApHealthDto> {
+    this.env.checkRegulatoryWithdrawal(this.interfaceName);
     const ap = this.env.ap;
     const serviceActive = ap.state === 'active' || ap.state === 'restarting';
     // Only AP-ENABLED counts: during a DFS CAC hostapd runs but must not transmit yet.
     const broadcasting = ap.state === 'active' && this.env.hostapdState === 'ENABLED';
     const cac = this.env.hostapdState === 'DFS';
+    const countryUpdate = this.env.hostapdState === 'COUNTRY_UPDATE';
     const issues: string[] = [];
     const warnings: string[] = [];
     if (!serviceActive) issues.push('AP service is not active');
     if (cac) issues.push(`DFS channel availability check in progress on channel ${ap.runtimeChannel}`);
+    else if (countryUpdate) issues.push('hostapd is waiting for the regulatory domain (COUNTRY_UPDATE); not broadcasting yet');
     else if (!broadcasting) issues.push(ap.state === 'error' && this.env.hostapdState === 'DISABLED' ? 'hostapd is disabled (radar detected / DFS failure)' : 'hostapd is not broadcasting');
     if (!ap.ipAssigned) issues.push(`${this.interfaceName} has no ${ap.config.ipAddress} address`);
     if (!ap.dhcpActive) issues.push('DHCP service is not active');
@@ -85,7 +122,7 @@ export class MockAccessPointProvider implements IAccessPointProvider {
     const healthy = issues.length === 0;
     const drift = broadcasting && ap.hostapdConfChannel !== ap.runtimeChannel;
     return {
-      state: ap.state === 'restarting' || cac ? 'recovering' : !healthy ? 'unhealthy' : drift ? 'degraded' : 'healthy',
+      state: ap.state === 'restarting' || cac || countryUpdate ? 'recovering' : !healthy ? 'unhealthy' : drift ? 'degraded' : 'healthy',
       healthy,
       serviceActive,
       broadcasting,
@@ -94,6 +131,7 @@ export class MockAccessPointProvider implements IAccessPointProvider {
       hostapdChannel: broadcasting ? ap.hostapdChannel : null,
       radioChannel: broadcasting ? ap.runtimeChannel : null,
       configChannel: ap.hostapdConfChannel,
+      hostapdState: this.env.hostapdState,
       issues,
       warnings,
       checkedAt: nowIso(),
@@ -157,20 +195,67 @@ export class MockAccessPointProvider implements IAccessPointProvider {
 
   async setChannel(channel: number, band: ApBand, options: SetChannelOptions): Promise<void> {
     const ap = this.env.ap;
+    this.env.checkRegulatoryWithdrawal(this.interfaceName);
     // Same channel and band already on the radio: nothing to do (no AP outage).
-    if (ap.state === 'active' && ap.runtimeChannel === channel && ap.runtimeBand === band && ap.ipAssigned && ap.dhcpActive) {
+    if (ap.state === 'active' && this.env.hostapdState === 'ENABLED' && ap.runtimeChannel === channel && ap.runtimeBand === band && ap.ipAssigned && ap.dhcpActive) {
       ap.hostapdConfChannel = channel;
       return;
     }
+    // The helper re-validates against the CURRENT regulatory/quarantine state (rascal_ap_channel_allowed).
+    const allowed = this.env.apChannelAllowed(channel, band);
+    if (!allowed.ok) throw new ApStartFailure(`${apStartFailureText('not_allowed', channel)} (${allowed.reason})`, 'not_allowed');
     if (options.override) {
       this.env.ap.channelOverride = { channel, band, expiresMono: this.env.clock.monoNow() + (options.ttlSeconds ?? 600) * 1000 };
     }
     this.env.mark(`ap:set-channel:${channel}`);
     await this.env.restartAp(`Moving to channel ${channel} (${band})`, this.interfaceName);
+    const last = this.env.lastApStart;
+    if (ap.runtimeChannel !== channel || ap.runtimeBand !== band || this.env.hostapdState !== 'ENABLED') {
+      // Like the helper: report the phase that failed and where the AP ended up.
+      const failed = this.findFailedStart(channel);
+      const failure = failed ?? (this.env.hostapdState === 'ENABLED' ? 'wrong_channel' : (last?.failure ?? 'error'));
+      const fallback = this.env.hostapdState === 'ENABLED' ? ap.runtimeChannel : null;
+      throw new ApStartFailure(
+        `${apStartFailureText(failure, channel)}${fallback !== null ? ` The access point returned to channel ${fallback}.` : ''}`,
+        failure,
+        { phase: failed ? 'COUNTRY_UPDATE' : (last?.phase ?? null), diagnostic: this.env.diagnostics[0]?.name ?? null, fallbackChannel: fallback },
+      );
+    }
+  }
+
+  /** The failure code of the most recent failed start on this channel (from the simulated journal). */
+  private findFailedStart(channel: number): string | null {
+    const ev = [...this.env.timeline].reverse().find((e) => e.startsWith(`ap:start-failed:${channel}:`));
+    return ev ? ev.split(':')[3]! : null;
   }
 
   async clearChannelOverride(): Promise<void> {
     this.env.ap.channelOverride = null;
+  }
+
+  async clearDfsQuarantine(channel: number | 'all'): Promise<void> {
+    if (channel === 'all') this.env.quarantine.clear();
+    else this.env.quarantine.delete(channel);
+    if (channel === 'all') this.env.startFailures.clear();
+    else this.env.startFailures.delete(channel);
+    this.env.log('rascal-helper', 'info', `dfs-quarantine-clear ${channel}`);
+  }
+
+  async listDiagnostics(): Promise<{ name: string; sizeBytes: number | null }[]> {
+    return this.env.diagnostics.map((d) => ({ name: d.name, sizeBytes: d.text.length }));
+  }
+
+  async readDiagnostic(name: string): Promise<string> {
+    const d = this.env.diagnostics.find((x) => x.name === name);
+    if (!d) throw new Error('Diagnostic bundle not found');
+    return d.text;
+  }
+
+  async collectDiagnostics(tag: string): Promise<string | null> {
+    const last = this.env.lastApStart;
+    const name = `${new Date().toISOString().replace(/[-:]/g, '').slice(0, 15)}-${tag}.txt`;
+    this.env.diagnostics = [{ name, text: `# Rascal diagnostic bundle (simulated) — ${tag}\nlast AP start: ${JSON.stringify(last)}` }, ...this.env.diagnostics].slice(0, 20);
+    return name;
   }
 
   async ensureUp(): Promise<void> {

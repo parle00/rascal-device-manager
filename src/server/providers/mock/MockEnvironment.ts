@@ -36,6 +36,8 @@ export interface MockNetworkDef {
   dhcpDelayMs?: number;
   /** Internet becomes reachable only this long (unscaled) after the lease (route/DNS settling). */
   internetDelayMs?: number;
+  /** The router announces a country in its beacons (802.11d country IE) — MOCK_COUNTRY_IE. */
+  countryIe?: boolean;
 }
 
 /** Simulated `iw phy` channel entry. */
@@ -95,8 +97,9 @@ export const MOCK_NETWORKS: MockNetworkDef[] = [
   { ssid: 'FarAway-AP', bssid: 'c0:25:e9:fa:12:0a', channel: 13, band: '2.4GHz', baseSignal: -90, security: 'wpa2-psk', password: 'faraway123', behavior: 'unreachable', subnet: '192.168.2' },
   { ssid: 'Rollback-Fail-Test', bssid: '06:aa:bb:cc:dd:0c', channel: 11, band: '2.4GHz', baseSignal: -71, security: 'wpa2-psk', password: 'never-matches-1', behavior: 'rollback_fault', subnet: '192.168.99' },
   // Real-device cases from 1.1.1 testing: a DFS 5 GHz network and its 2.4 GHz sibling on the same modem.
-  { ssid: 'TURKSAT-KABLONET-5G-hRQy', bssid: 'c8:3a:35:4f:21:a7', channel: 100, band: '5GHz', baseSignal: -64, security: 'wpa2-psk', password: 'kablonet-5g', behavior: 'normal', subnet: '192.168.0' },
-  { ssid: 'TURKSAT-KABLONET-2.4G-hRQy', bssid: 'c8:3a:35:4f:21:a6', channel: 6, band: '2.4GHz', baseSignal: -58, security: 'wpa2-psk', password: 'kablonet-24', behavior: 'normal', subnet: '192.168.0', internetDelayMs: 7000 },
+  // 1.1.2 hardware test: the modem announces CN in its country IE, which disables channel 100.
+  { ssid: 'TURKSAT-KABLONET-5G-hRQy', bssid: 'c8:3a:35:4f:21:a7', channel: 100, band: '5GHz', baseSignal: -64, security: 'wpa2-psk', password: 'kablonet-5g', behavior: 'normal', subnet: '192.168.0', countryIe: true },
+  { ssid: 'TURKSAT-KABLONET-2.4G-hRQy', bssid: 'c8:3a:35:4f:21:a6', channel: 6, band: '2.4GHz', baseSignal: -58, security: 'wpa2-psk', password: 'kablonet-24', behavior: 'normal', subnet: '192.168.0', internetDelayMs: 7000, countryIe: true },
   // Real-device case from 1.1.0: authentication took 43 s, then DHCP needed time too.
   { ssid: 'Slow-Auth-AP', bssid: '0e:aa:bb:cc:dd:0d', channel: 13, band: '2.4GHz', baseSignal: -73, security: 'wpa2-psk', password: 'slow-auth-1', behavior: 'normal', subnet: '192.168.88', authDelayMs: 43_000, dhcpDelayMs: 20_000 },
   { ssid: 'Rascal-Hidden', hidden: true, bssid: '02:11:32:aa:bb:0b', channel: 3, band: '2.4GHz', baseSignal: -63, security: 'wpa2-psk', password: 'hidden-pass', behavior: 'normal', subnet: '192.168.77' },
@@ -190,6 +193,37 @@ export interface MockFaults {
   internetDown: boolean;
 }
 
+export interface MockEnvOptions {
+  radioProfile?: 'bcm43455' | 'no-dfs';
+  /** stuck = hostapd stays in COUNTRY_UPDATE on DFS channels (observed on the Pi 4); ok = CAC completes. */
+  dfsStart?: 'stuck' | 'ok';
+  /** Country the Kablonet modem announces (country IE), null = none. */
+  countryIe?: string | null;
+  /** Mirrors helper.conf ALLOW_DFS=experimental (the root-side switch). */
+  allowDfs?: boolean;
+  /** helper.conf COUNTRY_UPDATE_TIMEOUT (ms, unscaled). */
+  countryUpdateMs?: number;
+  dfsMaxCacSeconds?: number;
+}
+
+export interface MockApStart {
+  channel: number;
+  band: ApBand;
+  result: 'starting' | 'enabled' | 'failed';
+  phase: string | null;
+  failure: string | null;
+  phases: { state: string; atSeconds: number }[];
+  diagnostic: string | null;
+  fallbackFrom: number | null;
+  atMono: number;
+}
+
+/** DFS quarantine durations (helper.conf DFS_QUARANTINE_SECONDS, escalating ×4 up to 24 h). */
+export const QUARANTINE_BASE_MS = 3600_000;
+export const QUARANTINE_MAX_MS = 86_400_000;
+/** systemd Restart= attempts the simulation performs before giving up (StartLimitBurst-like). */
+const MAX_START_ATTEMPTS = 3;
+
 /** Persisted form of a guard transaction (mirrors /var/lib/rascal-helper/transaction). */
 export interface MockStoredTxn extends Omit<GuardTransaction, 'timeoutSeconds'> {
   bootId: string;
@@ -205,8 +239,23 @@ export class MockEnvironment {
   wpaLive: MockWpaNetwork[] = [];
   readonly faults: MockFaults = { failRestores: 0, apIpMissingOnce: false, apIpMissingAlways: false, radarDuringCac: false, internetDown: false };
   radio: MockRadio = buildMockRadio('bcm43455');
-  /** What `hostapd_cli status` reports as state: ENABLED, DFS (CAC running) or DISABLED. */
-  hostapdState: 'ENABLED' | 'DFS' | 'DISABLED' = 'ENABLED';
+  /** What `hostapd_cli status` reports as state. */
+  hostapdState: 'ENABLED' | 'DFS' | 'DISABLED' | 'COUNTRY_UPDATE' = 'ENABLED';
+  readonly options: Required<MockEnvOptions>;
+  /** Configured country (hostapd country_code / wpa_supplicant country). */
+  readonly configuredCountry = 'TR';
+  /** DFS quarantine (root state file in reality), keyed by channel. */
+  readonly quarantine = new Map<number, { reason: string; untilMono: number; count: number }>();
+  /** Consecutive failed starts per channel (this boot). */
+  readonly startFailures = new Map<number, number>();
+  lastApStart: MockApStart | null = null;
+  lastGood: { channel: number; band: ApBand } | null = null;
+  lastGoodNonDfs: { channel: number; band: ApBand } | null = null;
+  dfsVerified: { channel: number; at: string } | null = null;
+  diagnostics: { name: string; text: string }[] = [];
+  /** Regulatory changes seen (global alpha2). */
+  regHistory: { at: string; from: string | null; to: string | null; cause: string | null }[] = [];
+  private lastReg: string | null = null;
   /** Number of simulated `systemctl restart rascal-ap` (to detect restart loops). */
   apRestarts = 0;
   /** Event order, used by tests to assert the sequence of radio operations. */
@@ -218,9 +267,18 @@ export class MockEnvironment {
     readonly speed: number,
     private readonly settings: SettingsRepository,
     readonly clock: Clock,
-    radioProfile: 'bcm43455' | 'no-dfs' = 'bcm43455',
+    options: MockEnvOptions | 'bcm43455' | 'no-dfs' = {},
   ) {
-    this.radio = buildMockRadio(radioProfile);
+    const o = typeof options === 'string' ? { radioProfile: options } : options;
+    this.options = {
+      radioProfile: o.radioProfile ?? 'bcm43455',
+      dfsStart: o.dfsStart ?? 'stuck',
+      countryIe: o.countryIe === undefined ? 'CN' : o.countryIe,
+      allowDfs: o.allowDfs ?? false,
+      countryUpdateMs: o.countryUpdateMs ?? 20_000,
+      dfsMaxCacSeconds: o.dfsMaxCacSeconds ?? 120,
+    };
+    this.radio = buildMockRadio(this.options.radioProfile);
     const config = settings.get<ApConfig>('mock.ap.config') ?? DEFAULT_AP_CONFIG;
     this.ap = {
       config,
@@ -301,74 +359,251 @@ export class MockEnvironment {
     else this.settings.delete('mock.guard.txn');
   }
 
+  // --- regulatory domain (iw reg get) ----------------------------------------------------------
+
   /**
-   * Mirrors deploy/system/rascal-ap-setup.sh: explicit override → station channel → default.
+   * Kernel regulatory state. While the station is associated with a router that announces a
+   * country (802.11d country IE), the global domain follows it — on the test device the Kablonet
+   * modem announced CN although hostapd and wpa_supplicant were set to TR. Never "corrected".
    */
-  decideApChannel(): { channel: number; band: ApBand; source: ApState['channelSource'] } {
-    const ov = this.ap.channelOverride;
-    if (ov && ov.expiresMono > this.clock.monoNow()) return { channel: ov.channel, band: ov.band, source: 'override' };
-    const sta = this.station.network;
-    if (sta && sta.band !== '6GHz') return { channel: sta.channel, band: sta.band, source: 'sta' };
-    return { channel: this.ap.config.channel, band: this.ap.config.band, source: 'default' };
+  currentReg(): { global: string; globalDfs: string | null; phy: string; phyDfs: string | null; byCountryIe: boolean } {
+    const net = this.station.network;
+    const ie = net?.countryIe && this.station.wpaState === 'COMPLETED' ? this.options.countryIe : null;
+    const global = ie && ie !== this.configuredCountry ? ie : this.radio.country;
+    const key = global;
+    if (this.lastReg !== null && this.lastReg !== key) {
+      this.regHistory = [...this.regHistory, { at: new Date().toISOString(), from: this.lastReg, to: key, cause: ie ? `country IE of ${net!.ssid}` : 'station disassociated (configured country restored)' }].slice(-20);
+      this.log('kernel', 'warn', `cfg80211: Regulatory domain changed to country: ${key}${ie ? ' (country IE)' : ''}`);
+    }
+    this.lastReg = key;
+    return { global, globalDfs: global === 'CN' ? 'DFS-FCC' : this.radio.dfsRegion, phy: '99', phyDfs: 'DFS-UNSET', byCountryIe: !!ie && ie !== this.configuredCountry };
   }
 
-  /** Simulated `systemctl restart rascal-ap` (setup script → hostapd → ready script → DHCP). */
-  async restartAp(reason: string, iface = 'ap0'): Promise<void> {
-    this.log('hostapd', 'info', `${iface}: ${reason}`);
-    this.log('hostapd', 'info', `${iface}: AP-DISABLED`);
-    this.mark('ap:restart');
-    this.apRestarts++;
-    this.ap.state = 'restarting';
-    this.hostapdState = 'DISABLED';
-    this.ap.ipAssigned = false;
-    this.ap.dhcpActive = false;
-    await this.delay(1800);
-    let decision = this.decideApChannel();
-    const decided = this.radio.channels.find((c) => c.channel === decision.channel && (decision.band === '5GHz') === c.frequencyMhz > 3000);
-    if (decided?.radar && decided.dfsState === 'unavailable') {
-      // Radar non-occupancy period: never retry the channel; keep local access on the default channel.
-      this.log('rascal-ap-setup', 'warn', `channel ${decision.channel} unavailable after radar detection — DFS fallback to channel ${this.ap.config.channel}`);
-      this.ap.channelOverride = null;
-      decision = { channel: this.ap.config.channel, band: this.ap.config.band, source: 'default' };
-      this.mark('ap:dfs-fallback');
+  /** Channel flags under the current regulatory domain (CN: 100–144 disabled). */
+  effectiveChannels(): MockRadioChannel[] {
+    const reg = this.currentReg();
+    return this.radio.channels.map((c) => (reg.global === 'CN' && c.channel >= 100 && c.channel <= 144 ? { ...c, disabled: true, radar: false, noIr: false, dfsState: null, cacMs: null } : c));
+  }
+
+  private channelEntry(channel: number, band: ApBand): MockRadioChannel | undefined {
+    return this.effectiveChannels().find((c) => c.channel === channel && (band === '5GHz') === c.frequencyMhz > 3000);
+  }
+
+  quarantineRemaining(channel: number): number {
+    const q = this.quarantine.get(channel);
+    if (!q) return 0;
+    const left = q.untilMono - this.clock.monoNow();
+    if (left <= 0) {
+      this.quarantine.delete(channel);
+      return 0;
     }
-    this.ap.runtimeChannel = decision.channel;
-    this.ap.runtimeBand = decision.band;
-    this.ap.hostapdChannel = decision.channel;
-    this.ap.hostapdConfChannel = decision.channel;
-    this.ap.channelSource = decision.source;
-    this.log('rascal-ap-setup', 'info', `AP channel ${decision.channel} (${decision.band}) source=${decision.source}`);
-    // DFS: hostapd stays in state "DFS" (not broadcasting) for the full Channel Availability Check.
-    const rc = this.radio.channels.find((c) => c.channel === decision.channel && (decision.band === '5GHz') === c.frequencyMhz > 3000);
-    if (rc?.radar && rc.dfsState !== 'available') {
-      this.hostapdState = 'DFS';
+    return left;
+  }
+
+  /** Mirrors rascal_ap_channel_allowed (root side). Sets a reason when refused. */
+  apChannelAllowed(channel: number, band: ApBand): { ok: boolean; reason: string | null } {
+    if (band === '2.4GHz') {
+      const c = this.channelEntry(channel, band);
+      return c && !c.disabled ? { ok: true, reason: null } : { ok: false, reason: `channel ${channel} disabled` };
+    }
+    const c = this.channelEntry(channel, band);
+    if (!c) return { ok: false, reason: `channel ${channel} not offered by the hardware` };
+    if (c.disabled) return { ok: false, reason: `channel ${channel} disabled by the regulatory domain ${this.currentReg().global}` };
+    if (c.radar) {
+      if (!this.options.allowDfs) return { ok: false, reason: 'DFS for the AP is experimental and disabled (ALLOW_DFS=false)' };
+      if (!this.radio.dfsOffload) return { ok: false, reason: 'driver has no DFS offload' };
+      const reg = this.currentReg();
+      if (reg.global !== this.configuredCountry) return { ok: false, reason: `regulatory domain ${reg.global} differs from country_code ${this.configuredCountry}` };
+      if (this.quarantineRemaining(channel) > 0) return { ok: false, reason: `channel ${channel} quarantined (${this.quarantine.get(channel)!.reason})` };
+      if (c.dfsState === 'unavailable') return { ok: false, reason: `radar detected recently on channel ${channel}` };
+      if (c.dfsState !== 'available' && (c.cacMs ?? 60_000) > this.options.dfsMaxCacSeconds * 1000) return { ok: false, reason: 'CAC exceeds DFS_MAX_CAC_SECONDS' };
+      return { ok: true, reason: null };
+    }
+    if (c.noIr) return { ok: false, reason: `channel ${channel} is No-IR` };
+    return { ok: true, reason: null };
+  }
+
+  /** Last verified safe channel (non-DFS) or the default channel. */
+  safeChannel(): { channel: number; band: ApBand } {
+    const lg = this.lastGoodNonDfs;
+    if (lg && this.apChannelAllowed(lg.channel, lg.band).ok && (this.startFailures.get(lg.channel) ?? 0) < 2) return lg;
+    return { channel: 6, band: '2.4GHz' };
+  }
+
+  /**
+   * Mirrors deploy/system/rascal-ap-setup.sh: explicit override → station channel → default,
+   * then refuses channels the AP may not use (regulatory, quarantine, repeated start failures)
+   * and falls back to the last verified safe channel. A station on a refused channel is
+   * disconnected (the single radio cannot serve both) — local access has priority.
+   */
+  decideApChannel(): { channel: number; band: ApBand; source: ApState['channelSource'] | 'fallback'; fallbackFrom: number | null; reason: string | null } {
+    const ov = this.ap.channelOverride;
+    let cand: { channel: number; band: ApBand; source: ApState['channelSource'] };
+    if (ov && ov.expiresMono > this.clock.monoNow()) cand = { channel: ov.channel, band: ov.band, source: 'override' };
+    else if (this.station.network && this.station.network.band !== '6GHz') cand = { channel: this.station.network.channel, band: this.station.network.band, source: 'sta' };
+    else cand = { channel: this.ap.config.channel, band: this.ap.config.band, source: 'default' };
+    const allowed = this.apChannelAllowed(cand.channel, cand.band);
+    const entry = this.channelEntry(cand.channel, cand.band);
+    const failures = this.startFailures.get(cand.channel) ?? 0;
+    const repeated = entry?.radar ? failures >= 1 : failures >= 2;
+    if (allowed.ok && !repeated) return { ...cand, fallbackFrom: null, reason: null };
+    const reason = allowed.ok ? `${failures} failed start(s) on channel ${cand.channel}` : allowed.reason;
+    const safe = this.safeChannel();
+    this.log('rascal-ap-setup', 'warn', `channel ${cand.channel} (${cand.source}) refused: ${reason} — using safe channel ${safe.channel}`);
+    if (cand.source === 'override') this.ap.channelOverride = null;
+    if (cand.source === 'sta') {
+      this.log('rascal-ap-setup', 'warn', `disconnecting wlan0 from ${this.station.network?.ssid}: the AP cannot follow it to channel ${cand.channel}`);
+      this.station.network = null;
+      this.station.ipAddress = null;
+      this.station.wpaState = 'DISCONNECTED';
+      this.station.suspended = true;
+    }
+    this.mark(`ap:fallback:${cand.channel}->${safe.channel}`);
+    if (entry?.radar) this.mark('ap:dfs-fallback');
+    return { ...safe, source: 'fallback', fallbackFrom: cand.channel, reason };
+  }
+
+  private quarantineAdd(channel: number, reason: string): void {
+    const prev = this.quarantine.get(channel);
+    const count = (prev?.count ?? 0) + 1;
+    const dur = Math.min(QUARANTINE_MAX_MS, QUARANTINE_BASE_MS * 4 ** (count - 1));
+    this.quarantine.set(channel, { reason, untilMono: this.clock.monoNow() + dur, count });
+    this.log('rascal-ap-ready', 'warn', `DFS channel ${channel} quarantined for ${Math.round(dur / 60000)} min (${reason}, failure #${count})`);
+    this.mark(`ap:quarantine:${channel}`);
+  }
+
+  private collectDiag(tag: string, start: MockApStart): string {
+    const stamp = new Date().toISOString().replace(/[-:]/g, '').slice(0, 15);
+    const name = `${stamp}-${tag}.txt`;
+    const reg = this.currentReg();
+    const text = [
+      `# Rascal diagnostic bundle (simulated) — ${tag}`,
+      `hostapd phases: ${start.phases.map((p) => `${p.state}@${p.atSeconds}s`).join(' → ')}`,
+      `iw reg get: global ${reg.global} ${reg.globalDfs ?? ''}; phy#0 ${reg.phy} ${reg.phyDfs ?? ''}`,
+      `channel ${start.channel}: ${JSON.stringify(this.channelEntry(start.channel, start.band) ?? null)}`,
+      'hostapd log level was raised to DEBUG for the attempt; iw event capture attached in a real bundle.',
+    ].join('\n');
+    this.diagnostics = [{ name, text }, ...this.diagnostics].slice(0, 20);
+    return name;
+  }
+
+  /**
+   * One hostapd start on the decided channel, tracking COUNTRY_UPDATE → (DFS/CAC) → ENABLED
+   * separately (rascal-ap-ready.sh). Returns the failure code, or null on AP-ENABLED.
+   */
+  private async startHostapd(decision: { channel: number; band: ApBand }, iface: string, start: MockApStart): Promise<string | null> {
+    const t0 = this.clock.monoNow();
+    const enter = (state: MockEnvironment['hostapdState']) => {
+      this.hostapdState = state;
+      start.phase = state;
+      start.phases.push({ state, atSeconds: Math.round(((this.clock.monoNow() - t0) * this.speed) / 1000) });
+    };
+    enter('COUNTRY_UPDATE');
+    const rc = this.channelEntry(decision.channel, decision.band);
+    if (!rc || rc.disabled) {
+      this.log('hostapd', 'error', `${iface}: Could not select hw_mode and channel (channel ${decision.channel} disabled)`);
+      enter('DISABLED');
+      return 'service_failed';
+    }
+    if (rc.radar && this.options.dfsStart === 'stuck') {
+      // Observed on the Pi 4: hostapd waits for a regulatory change event that never arrives.
+      await this.delay(this.options.countryUpdateMs);
+      this.log('hostapd', 'error', `${iface}: stayed in COUNTRY_UPDATE for ${Math.round(this.options.countryUpdateMs / 1000)} s (no regulatory confirmation) — start failed`);
+      return 'country_update_timeout';
+    }
+    await this.delay(300);
+    if (rc.radar && rc.dfsState !== 'available') {
+      enter('DFS');
       this.log('hostapd', 'info', `${iface}: DFS-CAC-START freq=${rc.frequencyMhz} chan=${rc.channel} cac_time=${Math.round((rc.cacMs ?? 60_000) / 1000)}s`);
       this.mark(`ap:cac:${rc.channel}`);
       await this.delay(rc.cacMs ?? 60_000);
       if (this.faults.radarDuringCac) {
         this.faults.radarDuringCac = false;
-        rc.dfsState = 'unavailable';
-        this.hostapdState = 'DISABLED';
-        this.ap.state = 'error';
+        const raw = this.radio.channels.find((c) => c.channel === rc.channel)!;
+        raw.dfsState = 'unavailable';
         this.log('hostapd', 'error', `${iface}: DFS-RADAR-DETECTED freq=${rc.frequencyMhz} — channel unavailable (non-occupancy period)`);
         this.mark(`ap:radar:${rc.channel}`);
-        return;
+        enter('DISABLED');
+        return 'radar';
       }
-      rc.dfsState = 'available';
+      const raw = this.radio.channels.find((c) => c.channel === rc.channel)!;
+      raw.dfsState = 'available';
       this.log('hostapd', 'info', `${iface}: DFS-CAC-COMPLETED success=1 freq=${rc.frequencyMhz}`);
     }
-    this.hostapdState = 'ENABLED';
-    this.ap.state = 'active';
-    this.ap.startedAt = Date.now();
-    this.log('hostapd', 'info', `${iface}: AP-ENABLED`);
-    if (this.faults.apIpMissingOnce || this.faults.apIpMissingAlways) {
-      this.faults.apIpMissingOnce = false;
-      this.log('rascal-ap-ready', 'error', `${iface}: failed to assign ${this.ap.config.ipAddress}`);
+    enter('ENABLED');
+    return null;
+  }
+
+  /**
+   * Simulated `systemctl restart rascal-ap` (setup script → hostapd → ready script → DHCP),
+   * including systemd's Restart= after a failed start: the next attempt is made by the setup
+   * script's safe-channel logic, never blindly on the same failing (DFS) channel.
+   */
+  async restartAp(reason: string, iface = 'ap0'): Promise<void> {
+    this.log('hostapd', 'info', `${iface}: ${reason}`);
+    this.log('hostapd', 'info', `${iface}: AP-DISABLED`);
+    this.mark('ap:restart');
+    for (let attempt = 1; attempt <= MAX_START_ATTEMPTS; attempt++) {
+      this.apRestarts++;
+      this.ap.state = 'restarting';
+      this.hostapdState = 'DISABLED';
+      this.ap.ipAssigned = false;
+      this.ap.dhcpActive = false;
+      await this.delay(1800);
+      const decision = this.decideApChannel();
+      this.ap.runtimeChannel = decision.channel;
+      this.ap.runtimeBand = decision.band;
+      this.ap.hostapdChannel = decision.channel;
+      this.ap.hostapdConfChannel = decision.channel;
+      this.ap.channelSource = decision.source === 'fallback' ? 'default' : decision.source;
+      this.log('rascal-ap-setup', 'info', `AP channel ${decision.channel} (${decision.band}) source=${decision.source}`);
+      const start: MockApStart = { channel: decision.channel, band: decision.band, result: 'starting', phase: null, failure: null, phases: [], diagnostic: null, fallbackFrom: decision.fallbackFrom, atMono: this.clock.monoNow() };
+      this.lastApStart = start;
+      const failure = await this.startHostapd(decision, iface, start);
+      if (failure) {
+        start.result = 'failed';
+        start.failure = failure;
+        this.ap.state = 'error';
+        this.hostapdState = 'DISABLED';
+        this.startFailures.set(decision.channel, (this.startFailures.get(decision.channel) ?? 0) + 1);
+        const entry = this.radio.channels.find((c) => c.channel === decision.channel && (decision.band === '5GHz') === c.frequencyMhz > 3000);
+        if (entry?.radar) this.quarantineAdd(decision.channel, failure);
+        start.diagnostic = this.collectDiag(`ap-start-${failure.replace(/_/g, '-')}`, start);
+        this.log('rascal-ap-ready', 'error', `AP did not reach AP-ENABLED on channel ${decision.channel}: ${failure} — exit 1 (no AP address assigned)`);
+        this.mark(`ap:start-failed:${decision.channel}:${failure}`);
+        continue; // systemd Restart= → setup script decides again
+      }
+      start.result = 'enabled';
+      this.startFailures.delete(decision.channel);
+      this.lastGood = { channel: decision.channel, band: decision.band };
+      const entry = this.radio.channels.find((c) => c.channel === decision.channel && (decision.band === '5GHz') === c.frequencyMhz > 3000);
+      if (entry?.radar) this.dfsVerified = { channel: decision.channel, at: new Date().toISOString() };
+      else this.lastGoodNonDfs = { channel: decision.channel, band: decision.band };
+      this.ap.state = 'active';
+      this.ap.startedAt = Date.now();
+      this.log('hostapd', 'info', `${iface}: AP-ENABLED`);
+      if (this.faults.apIpMissingOnce || this.faults.apIpMissingAlways) {
+        this.faults.apIpMissingOnce = false;
+        this.log('rascal-ap-ready', 'error', `${iface}: failed to assign ${this.ap.config.ipAddress}`);
+        return;
+      }
+      this.ap.ipAssigned = true;
+      this.ap.dhcpActive = true;
+      this.mark(`ap:up:${decision.channel}`);
       return;
     }
-    this.ap.ipAssigned = true;
-    this.ap.dhcpActive = true;
-    this.mark(`ap:up:${decision.channel}`);
+    this.log('systemd', 'error', `rascal-ap.service: start request repeated too quickly (${MAX_START_ATTEMPTS} attempts); the network guard keeps recovering with backoff`);
+  }
+
+  /** The AP stops when the regulatory domain withdraws its channel (e.g. country IE → CN). */
+  checkRegulatoryWithdrawal(iface = 'ap0'): void {
+    if (this.ap.state !== 'active' || this.hostapdState !== 'ENABLED') return;
+    const c = this.channelEntry(this.ap.runtimeChannel, this.ap.runtimeBand);
+    if (c && !c.disabled) return;
+    this.hostapdState = 'DISABLED';
+    this.ap.state = 'error';
+    this.log('hostapd', 'error', `${iface}: AP-DISABLED — channel ${this.ap.runtimeChannel} no longer allowed (regulatory domain ${this.currentReg().global})`);
+    this.mark(`ap:reg-withdrawn:${this.ap.runtimeChannel}`);
   }
 
   /**

@@ -15,5 +15,10 @@ export function accessPointRoutes(c: AppContainer): Router {
   r.get('/clients', ctl.clients);
   // Hardware / regulatory channel capabilities (DFS, No-IR, CAC, concurrent channels).
   r.get('/radio', ctl.radio);
+  r.post('/radio/quarantine/clear', ctl.clearQuarantine);
+  // Diagnostic bundles collected after failed AP starts (hostapd phases, iw reg, kernel log; no secrets).
+  r.get('/diagnostics', ctl.diagnostics);
+  r.post('/diagnostics', ctl.collectDiagnostics);
+  r.get('/diagnostics/:name', ctl.diagnostic);
   return r;
 }

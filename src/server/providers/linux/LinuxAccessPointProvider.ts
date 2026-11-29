@@ -1,19 +1,26 @@
 import fs from 'node:fs/promises';
-import type { ApBand, ApCapabilitiesDto, ApHealthDto, ApSecurity, ConnectedClientDto, RadioCapabilitiesDto } from '@shared/types';
-import { buildChannels } from '../../services/channelPolicy';
+import os from 'node:os';
+import type { ApBand, ApCapabilitiesDto, ApHealthDto, ApSecurity, ApStartStatusDto, ConnectedClientDto, RadioCapabilitiesDto, RegulatoryChangeDto, RegulatoryInfoDto } from '@shared/types';
+import { buildChannels, classifyAlpha2 } from '../../services/channelPolicy';
 import { channelToFrequency, prefixToMask } from '@shared/network';
 import type { AppConfig } from '../../config/env';
 import type { ApConfig } from '../../models';
-import type { CommandResult, ICommandRunner } from '../../utils/commandRunner';
+import { CommandError, helperDetail, type CommandResult, type ICommandRunner } from '../../utils/commandRunner';
 import { Coalescer } from '../../utils/coalesce';
 import { Errors } from '../../utils/errors';
 import type { Logger } from '../../utils/logger';
 import { nowIso } from '../../utils/time';
-import type { ApBackup, ApRuntimeStatus, IAccessPointProvider, SetChannelOptions } from '../interfaces';
+import { ApStartFailure, apStartFailureText, type ApBackup, type ApRuntimeStatus, type IAccessPointProvider, type SetChannelOptions } from '../interfaces';
+import { hostapdSsid, parseApStartStatus, parseConfigFile, parseDfsStatus, parseDhcpRange, parseDnsmasqLeases, parseIpAddrJson, parseIwInfo, parseIwPhy, parseIwReg, parseIwStationDump, parseKeyValue, parseWiphy } from './parsers';
 
 /** Written by rascal-network-guard (root, world-readable). */
 const GUARD_STATE_FILE = '/run/rascal-helper/guard.state';
-import { hostapdSsid, parseConfigFile, parseDhcpRange, parseDnsmasqLeases, parseIpAddrJson, parseIwInfo, parseIwPhy, parseIwReg, parseIwStationDump, parseKeyValue, parseWiphy } from './parsers';
+/** Last AP start (rascal-ap-setup.sh / rascal-ap-ready.sh): hostapd phases, result, diagnostics. */
+export const AP_START_STATUS_FILE = '/run/rascal-helper/ap-start.status';
+/** DFS policy state published by the helper/guard: ALLOW_DFS, quarantine, verified channel. */
+export const DFS_STATUS_FILE = '/run/rascal-helper/dfs.status';
+
+const DIAG_NAME = /^[0-9]{8}T[0-9]{6}-[a-z0-9_-]{1,40}\.txt$/;
 
 function securityFromHostapd(conf: Record<string, string>): ApSecurity {
   const wpa = conf.wpa ?? '0';
@@ -37,6 +44,9 @@ export class LinuxAccessPointProvider implements IAccessPointProvider {
   readonly interfaceName: string;
   private managedConfigAvailable = false;
   private radioCache: { at: number; value: RadioCapabilitiesDto } | null = null;
+  /** Regulatory domain changes seen by this process (global alpha2), newest last. */
+  private regHistory: RegulatoryChangeDto[] = [];
+  private lastRegKey: string | null = null;
   readonly reads = new Coalescer();
   private directHostapd: boolean | null = null;
 
@@ -83,9 +93,14 @@ export class LinuxAccessPointProvider implements IAccessPointProvider {
   async dispose(): Promise<void> {}
 
   /**
-   * Dynamic radio capabilities: `iw dev <if> info` → wiphy → `iw phy <phy> info` (channels,
-   * disabled / No-IR / radar flags, DFS state, CAC time, DFS_OFFLOAD, channel_switch, interface
-   * combinations) and `iw reg get` (country / DFS region). All read-only, no root needed.
+   * Dynamic radio capabilities, all read-only (no root needed):
+   *  - `iw dev <if> info` → wiphy
+   *  - `iw phy <phy> channels` → per channel: disabled / No IR / Radar detection, DFS state, CAC time.
+   *    (Modern iw no longer prints the DFS state in `iw phy info`; 1.1.2 read only `info` and showed
+   *    dfs_state=n/a on the device.) Falls back to `iw phy info` for old iw versions.
+   *  - `iw phy <phy> info` → DFS_OFFLOAD (advertised), channel_switch, interface combinations
+   *  - `iw reg get` → global and per-phy regulatory domain (98 = intersected, 99 = driver-built)
+   *  - status files of the helper: quarantine, verified DFS channel, last AP start
    */
   async getRadioCapabilities(fresh = false): Promise<RadioCapabilitiesDto> {
     const now = performance.now();
@@ -93,29 +108,88 @@ export class LinuxAccessPointProvider implements IAccessPointProvider {
     const n = this.config.network;
     const devInfo = await this.runner.run('/usr/sbin/iw', ['dev', n.wifiInterface, 'info'], { check: false });
     const phy = parseWiphy(devInfo.stdout) ?? parseWiphy((await this.runner.run('/usr/sbin/iw', ['dev', this.interfaceName, 'info'], { check: false })).stdout);
-    const [phyOut, regOut] = await Promise.all([
+    const [phyOut, chanOut, regOut, conf, dfsText, startText] = await Promise.all([
       phy ? this.runner.run('/usr/sbin/iw', ['phy', phy, 'info'], { check: false }) : this.runner.run('/usr/sbin/iw', ['list'], { check: false }),
+      phy ? this.runner.run('/usr/sbin/iw', ['phy', phy, 'channels'], { check: false }) : Promise.resolve({ stdout: '', stderr: '', exitCode: 1 }),
       this.runner.run('/usr/sbin/iw', ['reg', 'get'], { check: false }),
+      fs.readFile(this.config.linux.hostapdConfig, 'utf8').catch(() => ''),
+      fs.readFile(DFS_STATUS_FILE, 'utf8').catch(() => ''),
+      fs.readFile(AP_START_STATUS_FILE, 'utf8').catch(() => ''),
     ]);
     const info = parseIwPhy(phyOut.stdout);
-    const reg = parseIwReg(regOut.stdout);
-    const base = { dfsOffload: info.dfsOffload, country: reg.country, dfsMaxCacSeconds: n.dfsMaxCacSeconds };
+    const fromChannels = chanOut.exitCode === 0 ? parseIwPhy(chanOut.stdout).channels : [];
+    const channelsRaw = fromChannels.length ? fromChannels : info.channels;
+    const uptime = os.uptime();
+    const dfs = parseDfsStatus(dfsText, uptime);
+    const regulatory = this.regulatoryInfo(regOut.stdout, parseConfigFile(conf).country_code ?? null, await this.stationAssociated());
+    const policy = {
+      dfsOffload: info.dfsOffload,
+      country: regulatory.global?.alpha2 ?? null,
+      dfsMaxCacSeconds: n.dfsMaxCacSeconds,
+      // Both switches must agree: the panel flag and the helper's ALLOW_DFS=experimental.
+      dfsExperimental: n.dfsExperimental && dfs.allowDfs !== 'false',
+      regulatory,
+      quarantine: dfs.quarantine,
+    };
     const value: RadioCapabilitiesDto = {
       phy: phy ?? info.phy,
-      country: reg.country,
-      dfsRegion: reg.dfsRegion,
+      country: regulatory.global?.alpha2 ?? null,
+      dfsRegion: regulatory.global?.dfsRegion ?? null,
       dfsOffload: info.dfsOffload,
+      dfsOffloadVerified: dfs.verified,
+      dfsExperimental: policy.dfsExperimental,
+      regulatory,
+      quarantine: dfs.quarantine,
+      lastApStart: this.apStart(startText, uptime),
       channelSwitch: info.channelSwitch,
       maxConcurrentChannels: n.radioMode === 'dual' ? Math.max(2, info.maxConcurrentChannels) : info.maxConcurrentChannels,
       mode: n.radioMode,
       dfsMaxCacSeconds: n.dfsMaxCacSeconds,
-      channels: buildChannels(info.channels, base),
+      channels: buildChannels(channelsRaw, policy),
       detectedAt: nowIso(),
-      source: info.channels.length ? 'iw' : 'fallback',
+      source: channelsRaw.length ? 'iw' : 'fallback',
     };
-    if (!info.channels.length) this.logger.warn('Could not read radio capabilities from iw; DFS channels will be treated as unsupported');
+    if (!channelsRaw.length) this.logger.warn('Could not read radio capabilities from iw; DFS channels will be treated as unsupported');
     this.radioCache = { at: now, value };
     return value;
+  }
+
+  private async stationAssociated(): Promise<boolean> {
+    const r = await this.runner.run('/usr/sbin/iw', ['dev', this.config.network.wifiInterface, 'link'], { check: false }).catch(() => null);
+    return !!r && /^Connected to /m.test(r.stdout);
+  }
+
+  /** Regulatory state + change tracking (COUNTRY_IE / intersection detection). Never changes it. */
+  private regulatoryInfo(regText: string, configured: string | null, staAssociated: boolean): RegulatoryInfoDto {
+    const reg = parseIwReg(regText);
+    const global = reg.global ? { ...reg.global, kind: classifyAlpha2(reg.global.alpha2) } : null;
+    const phy = reg.phy ? { alpha2: reg.phy.alpha2, dfsRegion: reg.phy.dfsRegion, kind: classifyAlpha2(reg.phy.alpha2), selfManaged: reg.phy.selfManaged } : null;
+    const cfg = configured && /^[A-Z]{2}$/.test(configured) ? configured : null;
+    const matches = !!global && global.kind === 'country' && (!cfg || global.alpha2 === cfg);
+    const countryIeSuspected = !!global && !!cfg && global.alpha2 !== cfg && (global.kind === 'country' || global.kind === 'intersected') && staAssociated;
+    const key = `${global?.alpha2 ?? '-'}|${phy?.alpha2 ?? '-'}`;
+    if (this.lastRegKey !== null && this.lastRegKey !== key) {
+      const change: RegulatoryChangeDto = {
+        at: nowIso(),
+        from: this.lastRegKey,
+        to: key,
+        cause: countryIeSuspected ? 'country IE of the upstream access point (station associated)' : global?.kind === 'intersected' ? 'intersection of conflicting regulatory requests' : null,
+      };
+      this.regHistory = [...this.regHistory, change].slice(-20);
+      this.logger.warn('Regulatory domain changed', change);
+    }
+    this.lastRegKey = key;
+    let note: string | null = null;
+    if (global?.kind === 'intersected') note = 'Regulatory domain 98: the configured country was intersected with another request (typically the country IE of the upstream router). Some channels may be disabled; DFS is not used.';
+    else if (countryIeSuspected) note = `The kernel uses ${global!.alpha2}, announced by the upstream router (country IE), instead of the configured ${cfg}. This is regulatory behaviour and is not overridden.`;
+    else if (cfg && global && global.alpha2 !== cfg) note = `The kernel uses ${global.alpha2}, the access point is configured for ${cfg}.`;
+    return { global, phy, configuredCountry: cfg, matchesConfigured: matches, countryIeSuspected, note, history: this.regHistory };
+  }
+
+  private apStart(text: string, uptime: number): ApStartStatusDto | null {
+    const st = parseApStartStatus(text, uptime);
+    if (!st) return null;
+    return { ...st, band: st.hwMode === 'a' ? '5GHz' : st.hwMode === 'g' ? '2.4GHz' : null };
   }
 
   capabilities(): ApCapabilitiesDto {
@@ -195,7 +269,10 @@ export class LinuxAccessPointProvider implements IAccessPointProvider {
     // is running (no transmissions yet). iw is used only when hostapd_cli is unusable.
     const hostapdUsable = hostapd.exitCode === 0 && !!kv.state;
     const cac = hostapdUsable && kv.state === 'DFS';
-    const broadcasting = hostapdUsable ? kv.state === 'ENABLED' : iw.type === 'AP' && iw.channel !== null;
+    // 1.1.3: no `iw type AP` fallback — it reported broadcasting while hostapd never reached
+    // AP-ENABLED (stuck in COUNTRY_UPDATE). Without a readable hostapd state there is no proof.
+    const broadcasting = hostapdUsable && kv.state === 'ENABLED';
+    const countryUpdate = hostapdUsable && kv.state === 'COUNTRY_UPDATE';
     const ipAssigned = ip.ipv4 === n.apAddress && ip.prefixLength === n.apPrefixLength;
     const dhcpActive = dhcp.stdout.trim() === 'active';
     const hostapdChannel = kv.channel ? Number(kv.channel) : null;
@@ -205,7 +282,8 @@ export class LinuxAccessPointProvider implements IAccessPointProvider {
     const warnings: string[] = [];
     if (!serviceActive) issues.push(`${n.apService} is ${serviceState || 'not active'}`);
     if (cac) issues.push(`DFS channel availability check in progress on channel ${kv.channel ?? iw.channel ?? '?'}`);
-    else if (!broadcasting) issues.push(hostapdUsable ? `hostapd state is ${kv.state}` : 'hostapd is not broadcasting');
+    else if (countryUpdate) issues.push('hostapd is waiting for the regulatory domain (COUNTRY_UPDATE); not broadcasting yet');
+    else if (!broadcasting) issues.push(hostapdUsable ? `hostapd state is ${kv.state}` : 'hostapd state not readable (hostapd_cli); broadcasting cannot be confirmed');
     if (!ipAssigned) issues.push(`${this.interfaceName} does not have ${n.apAddress}/${n.apPrefixLength}`);
     if (!dhcpActive) issues.push(`${n.dhcpService} is ${dhcp.stdout.trim() || 'not active'}`);
     // The physical channel (iw) is authoritative. A stale hostapd/config channel is reported,
@@ -216,10 +294,11 @@ export class LinuxAccessPointProvider implements IAccessPointProvider {
     if (radio !== null && hostapdChannel !== null && hostapdChannel !== radio) {
       warnings.push(`hostapd reports channel ${hostapdChannel} (stale until the next AP start), radio is on channel ${radio}`);
     }
-    if (hostapd.exitCode !== 0 && broadcasting) warnings.push('hostapd_cli unavailable; broadcast verified with iw');
+    const lastStart = parseApStartStatus(await fs.readFile(AP_START_STATUS_FILE, 'utf8').catch(() => ''), os.uptime());
+    if (lastStart?.fallbackFrom) warnings.push(`The access point fell back from channel ${lastStart.fallbackFrom} after a failed start (${(lastStart.failure ?? 'unknown').replace(/_/g, ' ')})`);
     const healthy = issues.length === 0;
     const guardRecovering = /^STATE=recovering$/m.test(guardState);
-    const state = guardRecovering || cac || (serviceState === 'activating' && !healthy) ? 'recovering' : !healthy ? 'unhealthy' : drift ? 'degraded' : 'healthy';
+    const state = guardRecovering || cac || countryUpdate || (serviceState === 'activating' && !healthy) ? 'recovering' : !healthy ? 'unhealthy' : drift ? 'degraded' : 'healthy';
     return {
       state,
       healthy,
@@ -230,6 +309,7 @@ export class LinuxAccessPointProvider implements IAccessPointProvider {
       hostapdChannel,
       radioChannel: radio,
       configChannel,
+      hostapdState: hostapdUsable ? (kv.state ?? null) : null,
       issues,
       warnings,
       checkedAt: nowIso(),
@@ -316,16 +396,61 @@ export class LinuxAccessPointProvider implements IAccessPointProvider {
     const ttl = options.override ? String(options.ttlSeconds ?? 600) : '0';
     // The helper skips the restart when the radio is already healthy on this channel, and
     // optionally tries hostapd CSA (AP_CHANNEL_SWITCH=csa) before falling back to a restart.
-    // DFS: the helper waits for the full CAC (from iw) until hostapd reports AP-ENABLED.
-    await this.runner.helper('ap-set-channel', [String(channel), band === '5GHz' ? 'a' : 'g', ttl], {
-      timeoutMs: this.config.network.budgets.apSwitchMs + (options.cacMs ?? 0) + 30_000,
-    });
-    this.radioCache = null; // DFS state of the channel changed (usable → available / unavailable)
-    this.reads.invalidate();
+    // It tracks hostapd's phases (COUNTRY_UPDATE → DFS/CAC → ENABLED) with separate budgets and
+    // reports the failing phase (fail=...). On failure the AP is moved to the last verified safe
+    // channel and a failed DFS channel is quarantined.
+    const n = this.config.network;
+    try {
+      await this.runner.helper('ap-set-channel', [String(channel), band === '5GHz' ? 'a' : 'g', ttl], {
+        timeoutMs: n.budgets.apSwitchMs + n.apCountryUpdateMs + (options.cacMs ?? 0) + 30_000,
+      });
+    } catch (err) {
+      throw this.toStartFailure(err, channel);
+    } finally {
+      this.radioCache = null; // DFS state / quarantine of the channel may have changed
+      this.reads.invalidate();
+    }
+  }
+
+  private toStartFailure(err: unknown, channel: number): Error {
+    if (!(err instanceof CommandError)) return err as Error;
+    const d = helperDetail(err);
+    const failure = err.kind === 'timeout' ? 'timeout' : err.kind === 'busy' ? 'busy' : (d.fail ?? 'error');
+    const fallback = d.fallback && /^\d+$/.test(d.fallback) ? Number(d.fallback) : null;
+    const reason = d.reason ? ` (${d.reason})` : '';
+    const msg = `${apStartFailureText(failure, channel)}${reason}${fallback ? ` The access point returned to channel ${fallback}.` : ''}`;
+    this.logger.warn('AP channel change failed', { channel, failure, phase: d.phase ?? null, diag: d.diag ?? null, fallback, error: err.message });
+    return new ApStartFailure(msg, failure, { phase: d.phase ?? null, diagnostic: d.diag ?? null, fallbackChannel: fallback });
   }
 
   async clearChannelOverride(): Promise<void> {
     await this.runner.helper('ap-channel-clear', [], { check: false });
+  }
+
+  async clearDfsQuarantine(channel: number | 'all'): Promise<void> {
+    if (!this.config.linux.allowSystemChanges) throw Errors.systemChangesDisabled();
+    await this.runner.helper('dfs-quarantine-clear', [String(channel)], { timeoutMs: 15_000 });
+    this.radioCache = null;
+  }
+
+  async listDiagnostics(): Promise<{ name: string; sizeBytes: number | null }[]> {
+    const r = await this.runner.helper('diag-list', [], { check: false, timeoutMs: 15_000 });
+    return r.stdout
+      .split('\n')
+      .map((l) => l.trim().split(/\s+/))
+      .filter((p) => DIAG_NAME.test(p[0] ?? ''))
+      .map((p) => ({ name: p[0]!, sizeBytes: p[1] && /^\d+$/.test(p[1]) ? Number(p[1]) : null }));
+  }
+
+  async readDiagnostic(name: string): Promise<string> {
+    if (!DIAG_NAME.test(name)) throw Errors.badRequest('Invalid diagnostic name');
+    return (await this.runner.helper('diag-read', [name], { timeoutMs: 15_000 })).stdout;
+  }
+
+  async collectDiagnostics(tag: string): Promise<string | null> {
+    const safe = /^[a-z0-9_-]{1,40}$/.test(tag) ? tag : 'manual';
+    const r = await this.runner.helper('diag-collect', [safe], { check: false, timeoutMs: 45_000 });
+    return r.stdout.match(/^diag=(\S+)$/m)?.[1] ?? null;
   }
 
   /** Restore local access. Always permitted by the helper, even with system changes disabled. */

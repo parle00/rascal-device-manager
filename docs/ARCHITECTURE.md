@@ -102,6 +102,17 @@ Provider yaşam döngüsü: `snapshot → suspend → connect (geçici kayıt) �
 
 **Okuma yolu ve birleştirme (1.1.2):** `utils/coalesce.ts` (`Coalescer`) aynı anahtarlı eş zamanlı okumaları tek çağrıya indirir ve kısa TTL ile önbellekler; her mutasyon ilgili önbelleği temizler, döngülerdeki doğrulamalar `fresh` okuma kullanır. `wpa_cli`/`hostapd_cli status` mümkünse kontrol soketinden doğrudan, değilse helper üzerinden okunur. `WifiService.reconcileNetworkState()` 30 sn'de bir kilit ↔ işlem ↔ transaction tutarlılığını düzeltir (bitmiş işlemden kalan kilit, sahipsiz `running` işlem).
 
+**1.1.3: AP başlangıcı, regülasyon, bağımsız rollback:**
+
+- **Başlangıç hatası:** `IAccessPointProvider.setChannel` başarısız bir AP başlangıcını `ApStartFailure` olarak bildirir. Hata kodu `country_update_timeout`, `cac_timeout`, `dfs_failed`, `not_allowed`, `timeout` gibi değerlerden biridir; bilgi helper'ın `fail=/phase=/fallback=/diag=` satırlarından gelir.
+- **Kanal izni:** `WifiService.channelBlockedNow()` izni plan sonrası, AP geçişinden önce ve STA bağlandıktan sonra taze yeteneklerle yeniden kontrol eder.
+- **Kanal politikası:** `channelPolicy.dfsRegulatoryProblem()` regülasyon tutarlılığını kontrol eder (98/99/00, country IE, DFS bölgesi). `evaluateApChannel` deneysel DFS bayrağını ve karantinayı da dikkate alır.
+- **`failAndRollback`:**
+  - Her adımı gerçek sonucuyla `result.rollbackSteps` alanına yazar (`ok | failed | timeout | skipped | running | recovered`, kaynak: `panel | guard`) ve çalışırken yayınlar.
+  - İlk hatada kalan işi `INetworkGuard.rollbackNow({ onProgress })` ile bağımsız guard'a devreder. Linux'ta guard rollback'i `systemd-run` birimi olarak çalışır ve `rollback.status` dosyası okunur.
+- **Sonradan kurtarma:** `markLaterRecoveries()` (30 sn'de bir) guard'ın sonradan tamamladığı rollback'leri "recoveredLater" olarak işaretler.
+- **Komut çalıştırma:** `CommandRunner.helper` her çağrıya `--timeout` ekler. Timeout'ta önce SIGTERM, 8 sn sonra SIGKILL gönderir ve süreç bitene kadar sonucu bekletir. Exit 75 → `kind: 'busy'`, exit 124 → `kind: 'timeout'`.
+
 **AP sağlığı:** `getHealth()` servis + yayın + AP adresi + DHCP + `iw` ile fiziksel kanalı birlikte döndürür. `state`: `healthy | degraded | recovering | unhealthy`; `issues` (yerel erişimi bozan sorunlar, kurtarma tetikler) ve `warnings` (ör. hostapd'nin eski kanal göstermesi — asla restart tetiklemez) ayrıdır.
 
 * Ağ değiştiren işlemler `KeyedLock('network')` ile seri hale getirilir (`409 OPERATION_IN_PROGRESS`).

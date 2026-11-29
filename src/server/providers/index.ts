@@ -39,10 +39,17 @@ export async function createProviders(config: AppConfig, settings: SettingsRepos
     };
   }
 
-  const env = new MockEnvironment(config.mock.speed, settings, clock, config.mock.radioProfile);
+  const env = new MockEnvironment(config.mock.speed, settings, clock, {
+    radioProfile: config.mock.radioProfile,
+    dfsStart: config.mock.dfsStart,
+    countryIe: config.mock.countryIe,
+    allowDfs: config.network.dfsExperimental,
+    countryUpdateMs: config.network.apCountryUpdateMs,
+    dfsMaxCacSeconds: config.network.dfsMaxCacSeconds,
+  });
   logger.info('DEVICE_MODE=mock — all device operations are simulated');
   const wifi = new MockWifiProvider(env, config.network.wifiInterface);
-  const accessPoint = new MockAccessPointProvider(env, config.network.apInterface, { dfsMaxCacSeconds: config.network.dfsMaxCacSeconds, mode: config.network.radioMode });
+  const accessPoint = new MockAccessPointProvider(env, config.network.apInterface, { dfsMaxCacSeconds: config.network.dfsMaxCacSeconds, mode: config.network.radioMode, dfsExperimental: config.network.dfsExperimental });
   return {
     wifi,
     accessPoint,

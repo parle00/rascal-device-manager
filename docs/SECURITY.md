@@ -46,6 +46,8 @@ Ek başlıklar (helmet): katı CSP (`default-src 'self'`, harici kaynak yok, `fr
 * `PrivateTmp=false` zorunludur (`wpa_cli`/`hostapd_cli` yanıt soketleri). `/tmp` paylaşımlı olduğu için diğer sandbox kısıtları (`ProtectSystem=strict`, `ProtectHome`, kernel korumaları, adres ailesi kısıtı) korunmuştur.
 * (1.1.2) Salt-okuma durum sorguları (`wpa_cli`/`hostapd_cli status`, `timedatectl show`, `chronyc tracking/sources`) servis kullanıcısıyla çalıştırılabilir; bunlar allowlist'tedir ve yalnızca okuma alt komutlarıyla çağrılır. Değişiklik yapan her işlem helper'dan geçer ve audit'e yazılır.
 * (1.1.2) Helper'ın `time-sync` komutu yalnızca `chronyc online/refresh/burst` ve hız sınırlı `systemctl restart chrony` çalıştırır; chrony yapılandırmasına ve NTS kaynaklarına dokunmaz, argüman almaz.
+* (1.1.3) Hiçbir bileşen regülasyon alanını değiştirmez (`iw reg set` yok); country IE ile gelen kısıtlar yalnızca raporlanır. DFS, AP için deneysel ve varsayılan kapalıdır.
+* (1.1.3) Helper süre sınırları: komutlar ayrı süreç grubunda çalışır; süre dolunca grup durdurulur, ağ kilidi ancak ondan sonra serbest kalır (kilit zorla kaldırılmaz). Teşhis paketleri root'a ait dizinde (0600) tutulur, parolalar çıkarılır, yalnızca helper üzerinden ve isim doğrulamasıyla okunur; okuma ve karantina kaldırma audit'e yazılır.
 * (1.1.2) DFS/regülasyon: kanal izni donanımın bildirdiği bayraklara göre helper tarafında **bağımsız** olarak yeniden doğrulanır; radar algılama, CAC veya ülke kodu hiçbir koşulda devre dışı bırakılmaz ya da değiştirilmez.
 * Mock Mode'da `CommandRunner` hiç yüklenmez; Linux Mode'da mutasyonlar iki ayrı anahtarla kapalıdır (`LINUX_ALLOW_SYSTEM_CHANGES`, `ALLOW_CHANGES`).
 

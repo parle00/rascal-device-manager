@@ -16,6 +16,14 @@
 #   * Mutating commands require ALLOW_CHANGES=true in helper.conf (default false).
 #     Exception: restoring local access (ap-recover, service-restart, txn-rollback).
 #   * Only files under /etc/rascal-device-manager and root-owned state dirs are written.
+#   * 1.1.3 — deadlines and the network lock:
+#       rascal-helper --timeout <s> <command> …
+#     A supervisor runs the command in its own session/process group. When the deadline passes
+#     (or the caller sends SIGTERM) the WHOLE group is stopped first, and only then the network
+#     lock is released (it dies with the last process holding it). No orphaned child can keep
+#     the lock, and the lock is never removed while a change is still running.
+#     Exit codes: 75 = network lock busy (holder=… printed), 124 = deadline reached.
+#   * No command changes the regulatory domain (no `iw reg set`).
 # =============================================================================
 set -euo pipefail
 umask 077
@@ -55,19 +63,100 @@ managed_hostapd() {
   [[ -f "$HOSTAPD_CONF" && ! -L "$HOSTAPD_CONF" ]] || die "managed hostapd config $HOSTAPD_CONF not found (see deploy/network-integration.md)"
 }
 
+# Tracked AP restart (phases COUNTRY_UPDATE → DFS → ENABLED). On failure: make sure local access
+# comes back on the last verified safe channel, report fail=/phase=/fallback=/diag= and exit 2.
 restart_ap_and_verify() { # expected_channel (optional)
-  # DFS: hostapd stays in state DFS for the whole CAC; only AP-ENABLED counts as up.
-  local wait; wait="$(rascal_ap_start_wait)"
-  systemctl restart "$AP_SERVICE"
-  if ! rascal_wait_ap_healthy "$wait" "${1:-}"; then
-    if (( ${H_CAC:-0} )); then die "DFS channel availability check did not finish in ${wait}s (radar?) on channel ${1:-?}"; fi
-    rascal_ap_recover || true
-    rascal_wait_ap_healthy 10 "${1:-}" || die "AP not healthy after restart (${H_ISSUES% }; radio channel ${H_CHANNEL:-?}, expected ${1:-any})"
-  fi
+  local exp="${1:-$(rascal_get_kv "$HOSTAPD_CONF" channel)}"
+  rascal_ap_restart_tracked "$exp" && return 0
+  ap_start_failed "$exp"
 }
+
+ap_start_failed() { # channel
+  local ch="$1" fail="${AP_FAIL:-error}" phase="${AP_PHASE:-}" diag
+  diag="$(rascal_get_kv "$AP_START_STATUS" DIAG)"
+  if [[ -z "${AP_FALLBACK_CH:-}" ]]; then
+    # The start-up scripts did not fall back (or are older than 1.1.3): do it here.
+    rascal_ap_health || true
+    if ! (( H_BROADCAST )) && rascal_ap_fallback_safe "$fail"; then
+      rascal_ap_restart_tracked "$SAFE_CH" || true
+      rascal_ap_health || true
+      (( H_BROADCAST )) && AP_FALLBACK_CH="$H_CHANNEL"
+    fi
+  fi
+  [[ -n "$diag" ]] || diag="$(rascal_diag_collect "ap-start-${fail//_/-}")"
+  echo "fail=$fail"
+  [[ -n "$phase" ]] && echo "phase=$phase"
+  [[ -n "${AP_FALLBACK_CH:-}" ]] && echo "fallback=$AP_FALLBACK_CH"
+  echo "diag=$diag"
+  die "AP did not reach AP-ENABLED on channel $ch ($fail; hostapd phases: ${AP_PHASES:-none})"
+}
+
+# ---------------------------------------------------------------- deadline supervisor
+HELPER_TIMEOUT=""
+if [[ "${1:-}" == "--timeout" ]]; then
+  [[ "${2:-}" =~ ^[0-9]{1,4}$ ]] && (( ${2} >= 1 && ${2} <= 3600 )) || die "invalid --timeout"
+  HELPER_TIMEOUT="$2"; shift 2
+fi
+
+supervise_worker() { # command args…
+  set +e
+  local secret="" pid pgid deadline stopped="" i rc
+  # Commands that read a secret from stdin: read it here and hand it over through a pipe.
+  if [[ "$1" == "wifi-configure-network" || "$1" == "ap-update" ]]; then IFS= read -r -t 5 -n 128 secret || true; fi
+  # setsid: own session + process group (no controlling terminal → no SIGTTIN/SIGHUP surprises).
+  if [[ "$1" == "wifi-configure-network" || "$1" == "ap-update" ]]; then
+    RASCAL_HELPER_WORKER=1 RASCAL_HELPER_DEADLINE="$HELPER_TIMEOUT" setsid "$0" "$@" < <(printf '%s\n' "$secret") &
+  else
+    RASCAL_HELPER_WORKER=1 RASCAL_HELPER_DEADLINE="$HELPER_TIMEOUT" setsid "$0" "$@" < /dev/null &
+  fi
+  pid=$!
+  secret=""
+  sleep 0.1
+  pgid="$(ps -o pgid= -p "$pid" 2>/dev/null | tr -d ' ')"; [[ "$pgid" =~ ^[0-9]+$ ]] || pgid="$pid"
+  deadline=$(( $(rascal_uptime) + HELPER_TIMEOUT ))
+  stop_worker() {
+    stopped="$1"
+    rascal_log "stopping '$CMD_NAME' ($1, limit ${HELPER_TIMEOUT}s): terminating its process group $pgid before the network lock is released"
+    kill -TERM -- "-$pgid" 2>/dev/null
+    for (( i = 0; i < 10; i++ )); do kill -0 -- "-$pgid" 2>/dev/null || break; sleep 0.5; done
+    kill -KILL -- "-$pgid" 2>/dev/null
+    rascal_write_kv_file "$RUN_DIR/helper-interrupted" 0644 "CMD=$CMD_NAME" "WHY=$1" "AT_MONO=$(rascal_uptime)" 2>/dev/null
+  }
+  trap 'stop_worker signal' TERM INT HUP
+  while kill -0 "$pid" 2>/dev/null && [[ -z "$stopped" ]]; do
+    (( $(rascal_uptime) >= deadline )) && { stop_worker timeout; break; }
+    sleep 0.5
+  done
+  wait "$pid" 2>/dev/null; rc=$?
+  # Anything left in the group (should not happen) is not allowed to outlive the supervisor.
+  kill -0 -- "-$pgid" 2>/dev/null && kill -KILL -- "-$pgid" 2>/dev/null
+  if [[ -n "$stopped" ]]; then echo "fail=timeout"; echo "rascal-helper: '$CMD_NAME' stopped ($stopped after ${HELPER_TIMEOUT}s)" >&2; exit 124; fi
+  exit "$rc"
+}
+
+CMD_NAME="${1:-}"
+if [[ -n "$HELPER_TIMEOUT" && "${RASCAL_HELPER_WORKER:-}" != "1" ]]; then
+  supervise_worker "$@"
+fi
+# Worker: SIGTERM runs EXIT traps (e.g. removing a half-configured network entry).
+trap 'exit 143' TERM
 
 cmd="${1:-}"
 shift || true
+
+# How long to wait for the network lock: never longer than a third of our own deadline.
+LOCK_WAIT="$HELPER_LOCK_WAIT"
+if [[ "${RASCAL_HELPER_DEADLINE:-}" =~ ^[0-9]+$ ]]; then
+  w=$(( RASCAL_HELPER_DEADLINE / 3 )); (( w < 1 )) && w=1
+  (( w < LOCK_WAIT )) && LOCK_WAIT="$w"
+fi
+lock_or_busy() {
+  rascal_lock "$LOCK_WAIT" "helper $cmd" && return 0
+  echo "holder=$LOCK_HOLDER"
+  rascal_log "network is busy for '$cmd': held by $LOCK_HOLDER (waited ${LOCK_WAIT}s)"
+  echo "rascal-helper: network is busy (held by $LOCK_HOLDER)" >&2
+  exit 75
+}
 
 # Every command that changes network/AP/power state holds the root network lock, so the panel
 # (through this helper) and rascal-network-guard never change the network at the same time.
@@ -75,8 +164,8 @@ case "$cmd" in
   wifi-configure-network|wifi-select-network|wifi-enable-network|wifi-disable-network|wifi-remove-network|\
   wifi-set-priority|wifi-save-config|wifi-disconnect|wifi-reconnect|wifi-reconfigure|wifi-dhcp-renew|\
   wifi-flush-addr|wifi-restore-config|ap-restore|ap-update|ap-set-channel|ap-channel-clear|ap-recover|\
-  txn-begin|txn-end|service-restart|system-reboot|system-poweroff|time-sync)
-    rascal_lock 90 || die "network is busy (another network change or the network guard holds the lock)"
+  txn-begin|txn-end|service-restart|system-reboot|system-poweroff|time-sync|dfs-quarantine-clear)
+    lock_or_busy
     ;;
 esac
 
@@ -183,7 +272,7 @@ case "$cmd" in
     [[ "$ssid_hex" =~ ^([0-9a-f]{2}){1,32}$ ]] || die "invalid ssid"
     [[ "$security" =~ ^(open|wpa2-psk|wpa2-wpa3|wpa3-sae)$ ]] || die "invalid security"
     rascal_valid_channel "$channel" "$hw_mode" || die "invalid channel/hw_mode"
-    rascal_ap_channel_allowed "$channel" "$hw_mode" || die "channel $channel not allowed for the AP: $AP_DENY_REASON"
+    rascal_ap_channel_allowed "$channel" "$hw_mode" || { echo "fail=not_allowed"; echo "reason=$AP_DENY_REASON"; die "channel $channel not allowed for the AP: $AP_DENY_REASON"; }
     read_secret
     if [[ "$SECRET" == "-" || -z "$SECRET" ]]; then
       SECRET="$(rascal_get_kv "$HOSTAPD_CONF" wpa_passphrase)"
@@ -221,7 +310,7 @@ case "$cmd" in
     channel="${1:-}"; hw_mode="${2:-}"; ttl="${3:-0}"
     rascal_valid_channel "$channel" "$hw_mode" || die "invalid channel/hw_mode"
     # Hardware + regulatory check (DFS: radar detection offload, DFS state, CAC limit, country code).
-    rascal_ap_channel_allowed "$channel" "$hw_mode" || { echo "reason=$AP_DENY_REASON"; die "channel $channel not allowed for the AP: $AP_DENY_REASON"; }
+    rascal_ap_channel_allowed "$channel" "$hw_mode" || { echo "fail=not_allowed"; echo "reason=$AP_DENY_REASON"; die "channel $channel not allowed for the AP: $AP_DENY_REASON"; }
     is_int "$ttl" && (( ttl <= 7200 )) || die "invalid ttl"
     # Explicit request: the override makes rascal-ap-setup.sh use this channel instead of
     # deriving one from wlan0 (which is disconnected during a switch) or the default.
@@ -233,8 +322,7 @@ case "$cmd" in
       exit 0
     fi
     # Optional, same band, non-DFS target only: hostapd CSA; falls back to the proven restart.
-    if (( $(rascal_cac_seconds "$channel" "$hw_mode") == 0 )) && ! { rascal_channel_info "$channel" "$hw_mode" && (( CI_RADAR )); } \
-       && rascal_try_csa "$channel" "$hw_mode" && rascal_wait_ap_healthy 10 "$channel"; then exit 0; fi
+    if ! rascal_is_dfs_channel "$channel" "$hw_mode" && rascal_try_csa "$channel" "$hw_mode" && rascal_wait_ap_healthy 10 "$channel"; then exit 0; fi
     restart_ap_and_verify "$channel"
     ;;
   ap-channel-clear)   rascal_override_clear ;;
@@ -264,15 +352,54 @@ case "$cmd" in
     ;;
   txn-rollback)
     [[ -x "$GUARD" ]] || die "$GUARD not installed"
-    exec "$GUARD" rollback
+    exec "$GUARD" rollback manual
+    ;;
+  txn-rollback-request)
+    # Independent rollback: a transient systemd unit runs the guard's rollback. It survives the
+    # panel (crash, restart, request timeout) and reports progress in rollback.status. Restoring
+    # local access is always allowed, even with ALLOW_CHANGES=false.
+    [[ -x "$GUARD" ]] || die "$GUARD not installed"
+    reason="${1:-panel}"; [[ "$reason" =~ ^[a-z0-9-]{1,32}$ ]] || die "invalid reason"
+    if ! rascal_txn_read; then echo "id=none"; exit 0; fi
+    unit="rascal-rollback-${TXN_ID:0:8}"
+    if systemctl is-active --quiet "$unit.service"; then echo "id=$TXN_ID"; echo "already=running"; exit 0; fi
+    systemctl reset-failed "$unit.service" >/dev/null 2>&1 || true
+    RB_STEPS=(); RB_START="$(rascal_uptime)"
+    rascal_rollback_publish queued "requested ($reason)"
+    systemd-run --no-block --quiet --unit="$unit" --service-type=oneshot \
+      --property=TimeoutStartSec=$(( ROLLBACK_MAX_SECONDS + 180 )) \
+      --description="Rascal independent network rollback ($TXN_ID)" "$GUARD" rollback "$reason" \
+      || die "systemd-run failed"
+    rascal_log "independent rollback of $TXN_ID requested ($reason) as $unit.service"
+    echo "id=$TXN_ID"
+    ;;
+
+  # ---------------------------------------------------------------- DFS quarantine & diagnostics
+  dfs-quarantine-clear)
+    rascal_need_changes
+    [[ "${1:-}" == "all" ]] || { is_int "${1:-}" && (( $1 >= 36 && $1 <= 165 )); } || die "invalid channel"
+    rascal_quarantine_clear "$1"
+    ;;
+  diag-collect)
+    tag="${1:-manual}"; [[ "$tag" =~ ^[a-z0-9_-]{1,40}$ ]] || die "invalid tag"
+    echo "diag=$(rascal_diag_collect "$tag")"
+    ;;
+  diag-list)
+    [[ -d "$DIAG_DIR" ]] || exit 0
+    ls -1t "$DIAG_DIR" 2>/dev/null | grep -E '^[0-9]{8}T[0-9]{6}-[a-z0-9_-]{1,40}\.txt$' | head -n 20 | while read -r f; do echo "$f $(stat -c %s "$DIAG_DIR/$f" 2>/dev/null || echo -)"; done
+    ;;
+  diag-read)
+    [[ "${1:-}" =~ ^[0-9]{8}T[0-9]{6}-[a-z0-9_-]{1,40}\.txt$ ]] || die "invalid name"
+    f="$DIAG_DIR/$1"; [[ -f "$f" && ! -L "$f" ]] || die "not found"
+    head -c 1048576 "$f"
     ;;
 
   # ---------------------------------------------------------------- services & power
   service-restart)
     [[ "${1:-}" == "$AP_SERVICE" || "${1:-}" == "$DHCP_SERVICE" || "${1:-}" == "$WIFI_SERVICE" ]] || die "unit not allowed"
-    systemctl restart "$1"
+    timeout 120 systemctl restart "$1" 8>&-
     ;;
-  time-sync)       rascal_need_changes; rascal_time_sync "panel" ;;
+  time-sync)       rascal_need_changes; rascal_time_sync "panel" 8>&- ;;
   system-reboot)   rascal_need_changes; systemctl reboot ;;
   system-poweroff) rascal_need_changes; systemctl poweroff ;;
 

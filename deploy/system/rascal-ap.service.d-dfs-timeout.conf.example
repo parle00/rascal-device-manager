@@ -1,7 +1,13 @@
 # EXAMPLE drop-in: /etc/systemd/system/rascal-ap.service.d/20-dfs-timeout.conf
-# Needed before using DFS channels: hostapd needs the full Channel Availability Check (CAC,
-# typically 60 s on channel 52–64/100–144, 600 s on weather-radar channels which are refused by
-# default) before AP-ENABLED, and rascal-ap-ready.sh waits for it. The default start timeout
-# (90 s) would kill the unit during a CAC.
+#
+# rascal-ap-ready.sh waits for hostapd's phases before it counts the AP as up:
+#   COUNTRY_UPDATE (≤ COUNTRY_UPDATE_TIMEOUT, 20 s) + AP-ENABLED (≤ AP_ENABLE_TIMEOUT, 25 s)
+#   + on a DFS channel the radar check (CAC, 60 s on 52–64 / 100–144) + CAC_MARGIN_SECONDS (15 s)
+# ≈ 120 s worst case for a DFS channel. The default start timeout (90 s) would kill the unit first.
+#
+# RestartSec gives the start-up scripts a moment between attempts. After a failed start
+# rascal-ap-setup.sh refuses the failing channel and uses the last verified safe channel, so
+# systemd's Restart= never loops on the same (DFS) channel.
 [Service]
 TimeoutStartSec=240
+RestartSec=5

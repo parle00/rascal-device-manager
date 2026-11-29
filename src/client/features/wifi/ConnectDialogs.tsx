@@ -196,9 +196,11 @@ export function ConnectDialog({ network, onClose }: { network: WifiNetworkDto | 
           {flow.blocked && <BlockedNotice />}
           <ImpactNotice network={network} />
           {network.dfs && network.dfs.cacSeconds > 0 && (
-            <Alert tone="info" title={`DFS channel ${network.channel}: about ${network.dfs.cacSeconds} s radar check`}>
-              Before the access point may transmit on this channel it must listen for radar (regulatory requirement). The device's own Wi-Fi is off during this time;
-              your phone or computer may need to rejoin "Rascal-Device" afterwards. This page continues automatically when you are back. If radar is detected, the previous configuration is restored.
+            <Alert tone="warning" title={`Experimental: DFS channel ${network.channel}, about ${network.dfs.cacSeconds} s radar check`}>
+              DFS for the local access point is experimental and has not been verified on this hardware. Before the access point may transmit it must listen for radar
+              (regulatory requirement); the device's own Wi-Fi is off meanwhile and your phone or computer may need to rejoin "Rascal-Device". If hostapd does not reach
+              AP-ENABLED (e.g. stuck in COUNTRY_UPDATE), radar is detected or the router announces a different country, the channel is quarantined and the previous
+              configuration is restored on the last verified safe channel.
             </Alert>
           )}
           {network.saved && network.secured && (

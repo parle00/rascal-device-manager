@@ -85,6 +85,10 @@ const EnvSchema = z.object({
   /** Probe list, e.g. "tcp:1.1.1.1:443,tcp:8.8.8.8:443,dns:connectivity-check.ubuntu.com,https:https://example.com/". */
   INTERNET_PROBES: csv,
   WIFI_DFS_MAX_CAC_SECONDS: int(120, 0, 1200),
+  /** DFS channels for the local AP: experimental opt-in, OFF by default (not verified on hardware). */
+  WIFI_DFS_EXPERIMENTAL: bool(false),
+  /** hostapd may stay in COUNTRY_UPDATE this long before the AP start counts as failed (helper.conf: COUNTRY_UPDATE_TIMEOUT). */
+  WIFI_AP_COUNTRY_UPDATE_SECONDS: int(20, 5, 300),
   /** shared = one radio for AP+STA (Raspberry Pi), dual = independent radios (future). */
   WIFI_RADIO_MODE: z.enum(['shared', 'dual']).optional().default('shared'),
   TIME_SYNC_ENABLED: bool(true),
@@ -109,6 +113,10 @@ const EnvSchema = z.object({
   MOCK_SPEED: z.coerce.number().min(0.001).max(100).optional().default(1),
   /** Simulated radio: bcm43455 (DFS offload, like the Pi 4) or no-dfs. */
   MOCK_RADIO_PROFILE: z.enum(['bcm43455', 'no-dfs']).optional().default('bcm43455'),
+  /** Simulated DFS AP start: stuck = hostapd stays in COUNTRY_UPDATE (as observed on the Pi 4), ok = CAC completes. */
+  MOCK_DFS_START: z.enum(['stuck', 'ok']).optional().default('stuck'),
+  /** Country announced by the simulated Kablonet modem (country IE); "none" disables it. */
+  MOCK_COUNTRY_IE: z.string().regex(/^([A-Z]{2}|none)$/).optional().default('CN'),
 });
 
 export interface AppConfig {
@@ -151,6 +159,8 @@ export interface AppConfig {
     internetCheckTargets: { host: string; port: number }[];
     internetProbes: InternetProbeSpec[];
     dfsMaxCacSeconds: number;
+    dfsExperimental: boolean;
+    apCountryUpdateMs: number;
     radioMode: 'shared' | 'dual';
     timeSyncEnabled: boolean;
     internetCheckIntervalMs: number;
@@ -168,7 +178,7 @@ export interface AppConfig {
     directStatusReads: boolean;
     guardMarginMs: number;
   };
-  mock: { speed: number; radioProfile: 'bcm43455' | 'no-dfs' };
+  mock: { speed: number; radioProfile: 'bcm43455' | 'no-dfs'; dfsStart: 'stuck' | 'ok'; countryIe: string | null };
 }
 
 /** Per-stage time budgets in milliseconds (measured with the monotonic clock). */
@@ -295,6 +305,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, overrides: Part
       internetCheckTargets: parseTargets(e.INTERNET_CHECK_TARGETS),
       internetProbes: parseProbes(e.INTERNET_PROBES, parseTargets(e.INTERNET_CHECK_TARGETS), e.INTERNET_CHECK_TARGETS.length > 0),
       dfsMaxCacSeconds: e.WIFI_DFS_MAX_CAC_SECONDS,
+      dfsExperimental: e.WIFI_DFS_EXPERIMENTAL,
+      apCountryUpdateMs: e.WIFI_AP_COUNTRY_UPDATE_SECONDS * 1000,
       radioMode: e.WIFI_RADIO_MODE,
       timeSyncEnabled: e.TIME_SYNC_ENABLED,
       internetCheckIntervalMs: e.INTERNET_CHECK_INTERVAL_SECONDS * 1000,
@@ -312,6 +324,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, overrides: Part
       directStatusReads: e.LINUX_DIRECT_STATUS_READS,
       guardMarginMs: e.GUARD_MARGIN_SECONDS * 1000,
     },
-    mock: { speed: e.MOCK_SPEED, radioProfile: e.MOCK_RADIO_PROFILE },
+    mock: { speed: e.MOCK_SPEED, radioProfile: e.MOCK_RADIO_PROFILE, dfsStart: e.MOCK_DFS_START, countryIe: e.MOCK_COUNTRY_IE === 'none' ? null : e.MOCK_COUNTRY_IE },
   };
 }

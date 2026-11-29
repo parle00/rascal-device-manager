@@ -234,6 +234,22 @@ export interface WifiConnectResultDto {
   /** AP broadcasting + AP IP + DHCP verified after the operation. */
   localAccessVerified: boolean;
   restoredSsid: string | null;
+  /** Every rollback step with its real outcome (1.1.3). Absent on operations from older versions. */
+  rollbackSteps?: RollbackStepDto[];
+  /** Set when an unverified rollback was completed later (network guard / manual recovery). */
+  recoveredLater?: { at: string; detail: string } | null;
+}
+
+export type RollbackStepStatus = 'ok' | 'failed' | 'timeout' | 'skipped' | 'running' | 'recovered';
+
+export interface RollbackStepDto {
+  id: string;
+  label: string;
+  status: RollbackStepStatus;
+  detail: string | null;
+  durationMs: number | null;
+  /** panel = this app; guard = the independent root network guard (rascal-network-guard). */
+  source: 'panel' | 'guard';
 }
 
 export interface SavedNetworkDto {
@@ -412,6 +428,8 @@ export interface ApHealthDto {
   radioChannel: number | null;
   /** Channel written in the managed hostapd configuration (used on the next AP start). */
   configChannel: number | null;
+  /** hostapd state (ENABLED, COUNTRY_UPDATE, DFS, DISABLED, …) when readable. */
+  hostapdState?: string | null;
   /** Hard problems: local access is broken. */
   issues: string[];
   /** Soft problems: local access works but information is inconsistent. Never trigger restarts. */
@@ -570,12 +588,85 @@ export interface RadioChannelDto {
   apReason: string | null;
 }
 
+/**
+ * Regulatory state as the kernel reports it (`iw reg get`). Special codes: 00 = world,
+ * 98 = intersection of several requests (e.g. user setting + an access point's country IE),
+ * 99 = built by the driver. Only a real two-letter country is a usable basis for DFS.
+ */
+export type RegulatoryKind = 'country' | 'world' | 'intersected' | 'driver' | 'unknown';
+
+export interface RegulatoryDomainDto {
+  alpha2: string;
+  dfsRegion: string | null;
+  kind: RegulatoryKind;
+}
+
+export interface RegulatoryChangeDto {
+  at: string;
+  from: string | null;
+  to: string | null;
+  /** Best-effort explanation (e.g. country IE of the upstream access point). */
+  cause: string | null;
+}
+
+export interface RegulatoryInfoDto {
+  global: RegulatoryDomainDto | null;
+  phy: (RegulatoryDomainDto & { selfManaged: boolean }) | null;
+  /** country_code of the managed hostapd configuration. */
+  configuredCountry: string | null;
+  /** Global domain is a real country equal to the configured one. */
+  matchesConfigured: boolean;
+  /** The domain differs from the configured country while the station is associated (COUNTRY_IE). */
+  countryIeSuspected: boolean;
+  note: string | null;
+  history: RegulatoryChangeDto[];
+}
+
+export interface DfsQuarantineDto {
+  channel: number;
+  reason: string;
+  remainingSeconds: number;
+  count: number;
+}
+
+/** Last AP start as recorded by rascal-ap-ready.sh (hostapd phases tracked separately). */
+export interface ApStartStatusDto {
+  channel: number | null;
+  band: ApBand | null;
+  result: 'starting' | 'enabled' | 'failed';
+  /** Last hostapd state seen (COUNTRY_UPDATE, DFS, ENABLED, …). */
+  phase: string | null;
+  /** country_update_timeout, cac_timeout, dfs_failed, no_ir, service_failed, enable_timeout, … */
+  failure: string | null;
+  /** hostapd states with the seconds after start at which they were entered. */
+  phases: { state: string; atSeconds: number }[];
+  /** Diagnostic bundle collected for a failed start. */
+  diagnostic: string | null;
+  fallbackFrom: number | null;
+  ageSeconds: number | null;
+}
+
+export interface DiagnosticBundleDto {
+  name: string;
+  sizeBytes: number | null;
+}
+
 export interface RadioCapabilitiesDto {
   phy: string | null;
   country: string | null;
   dfsRegion: string | null;
-  /** brcmfmac firmware performs radar detection/CAC for the AP (NL80211_EXT_FEATURE_DFS_OFFLOAD). */
+  /**
+   * The driver ADVERTISES radar detection for the AP (NL80211_EXT_FEATURE_DFS_OFFLOAD).
+   * This is not proof that DFS works: see dfsOffloadVerified.
+   */
   dfsOffload: boolean;
+  /** A DFS channel actually reached AP-ENABLED on this device (null = never verified). */
+  dfsOffloadVerified: { channel: number; at: string } | null;
+  /** DFS for the AP is an experimental opt-in (WIFI_DFS_EXPERIMENTAL / ALLOW_DFS=experimental). */
+  dfsExperimental: boolean;
+  regulatory: RegulatoryInfoDto;
+  quarantine: DfsQuarantineDto[];
+  lastApStart: ApStartStatusDto | null;
   /** Driver advertises channel switch (CSA) support. */
   channelSwitch: boolean;
   /** Max distinct channels across interfaces (1 = AP and STA must share a channel). */

@@ -23,6 +23,7 @@ import {
   type WifiStatusDto,
   type RadioCapabilitiesDto,
   type TimeStatusDto,
+  type DiagnosticBundleDto,
 } from '@shared/types';
 import { api } from '@/lib/api';
 import { pollingMode } from '@/lib/pollingMode';
@@ -70,6 +71,19 @@ export const useApStatus = (interval = 15_000) =>
 
 export const useRadioCapabilities = () =>
   useQuery({ queryKey: ['ap', 'radio'], queryFn: () => api.get<RadioCapabilitiesDto>('/access-point/radio'), staleTime: 60_000 });
+
+export const useClearDfsQuarantine = () => {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (channel: number | 'all') => api.post<{ cleared: number | 'all' }>('/access-point/radio/quarantine/clear', { channel }),
+    onSuccess: () => void qc.invalidateQueries({ queryKey: ['ap', 'radio'] }),
+  });
+};
+
+export const useDiagnostics = (enabled: boolean) =>
+  useQuery({ queryKey: ['ap', 'diagnostics'], queryFn: () => api.get<DiagnosticBundleDto[]>('/access-point/diagnostics'), enabled, staleTime: 15_000 });
+
+export const fetchDiagnostic = (name: string) => api.get<{ name: string; text: string }>(`/access-point/diagnostics/${encodeURIComponent(name)}`);
 
 export const useTimeStatus = () => useQuery({ queryKey: ['system', 'time'], queryFn: () => api.get<TimeStatusDto>('/system/time'), refetchInterval: 30_000 });
 

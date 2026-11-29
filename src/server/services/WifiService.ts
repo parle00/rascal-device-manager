@@ -13,12 +13,13 @@ import type {
   WifiStatusDto,
   WifiBand,
   RadioCapabilitiesDto,
+  RollbackStepDto,
 } from '@shared/types';
 import { bandFromFrequency, channelToFrequency, frequencyToChannel, isValidWpaPassphrase, signalLevelFromDbm, signalQualityFromDbm } from '@shared/network';
 import { assessChannel, looksLikeSameRouter } from './channelPolicy';
 import type { AppConfig } from '../config/env';
 import type { SavedNetwork, SecretType } from '../models';
-import type { INetworkGuard, IWifiProvider, WifiCredential, WifiLinkInfo, WifiScanResult, WifiSnapshot } from '../providers/interfaces';
+import { ApStartFailure, type GuardRollbackStep, type INetworkGuard, type IWifiProvider, type WifiCredential, type WifiLinkInfo, type WifiScanResult, type WifiSnapshot } from '../providers/interfaces';
 import type { SavedNetworkRepository } from '../repositories/SavedNetworkRepository';
 import { TimeoutError, withTimeout, type KeyedLock, type TaskTracker } from '../utils/async';
 import { deriveWpaPsk } from '../utils/crypto';
@@ -34,6 +35,28 @@ import type { ConnectivityService } from './ConnectivityService';
 import type { OperationService } from './OperationService';
 
 const UNSUPPORTED_SECURITY: WifiSecurity[] = ['wpa2-enterprise', 'wep'];
+
+/** Labels of the rollback steps (panel and independent guard). */
+export const ROLLBACK_STEP_LABELS: Record<string, string> = {
+  disconnect_target: 'Disconnect from the target network',
+  restore_ap: 'Move the access point back',
+  restore_wifi: 'Restore the previous Wi-Fi configuration',
+  verify: 'Verify local access, Wi-Fi and channels',
+  guard_rollback: 'Independent network guard rollback',
+  verify_after_guard: 'Verify again after the guard',
+  wifi_disconnect: 'Guard: disconnect the station',
+  wifi_restore: 'Guard: restore the Wi-Fi configuration',
+  ap_channel: 'Guard: access point channel',
+  ap_start: 'Guard: access point start (AP-ENABLED)',
+  ap_restore: 'Guard: restore the access point configuration',
+  local_access: 'Guard: local access (address, DHCP)',
+  wifi_reconnect: 'Guard: reconnect the previous network',
+  guard_verify: 'Guard: final verification',
+  later_recovery: 'Recovered later by the network guard',
+};
+
+/** Seconds a single panel rollback step may take before it is handed to the guard. */
+const ROLLBACK_STEP_MAX_MS = 45_000;
 
 /**
  * How joining a network on `channel` affects the AP. Decided from the radio's real capabilities
@@ -162,7 +185,10 @@ export class WifiService {
     await this.provider.initialize();
     await this.recoverInterruptedTransaction();
     this.connectivity.start();
-    this.reconcileTimer = setInterval(() => this.reconcileNetworkState(), Math.max(1000, this.scaled(30_000)));
+    this.reconcileTimer = setInterval(() => {
+      this.reconcileNetworkState();
+      void this.markLaterRecoveries().catch(() => undefined);
+    }, Math.max(1000, this.scaled(30_000)));
     this.reconcileTimer.unref();
     if (this.config.network.autoConnectOnStartup) {
       // Fire and forget: startup must not block on radio operations.
@@ -214,7 +240,7 @@ export class WifiService {
     if (!this.lock.tryAcquire(NETWORK_LOCK, owner)) return;
     try {
       this.logger.warn('Unfinished Wi-Fi transaction found at startup; rolling back', { id: txn.id });
-      const result = await this.guard.rollbackNow();
+      const result = await this.guard.rollbackNow({ reason: 'startup' });
       const health = await this.ap.verifyLocalAccess();
       this.audit.record(result.ok && health.healthy ? 'wifi.connect.recovered' : 'wifi.connect.recovery_failed', SYSTEM_ACTOR, txn.previousSsid, {
         detail: result.detail,
@@ -518,6 +544,13 @@ export class WifiService {
       // 3. Move the AP first (only if the channel/band really differs), then verify it
       const target = plan.target;
       if (target && (target.channel !== ctx.previousRadio.channel || target.band !== ctx.previousRadio.band)) {
+        // Channel permissions can change at any time (country IE of a nearby router, radar,
+        // quarantine): re-check them right before the switch, not only when the plan was made.
+        const blocked = await this.channelBlockedNow(target);
+        if (blocked) {
+          await this.failAndRollback(opId, plan, 'channel_alignment_failed', `The access point may no longer use channel ${target.channel}: ${blocked}`, ctx, actor);
+          return;
+        }
         stage(
           'aligning_channel',
           target.cacMs > 0
@@ -527,11 +560,21 @@ export class WifiService {
         ctx.channelChanged = true;
         const apStart = this.clock.monoNow();
         try {
-          await bounded(this.ap.alignChannel(target.channel, target.band, cacMs), budgets.apSwitchMs, 'AP channel switch');
+          // Slightly longer than the helper's own deadline (apSwitch + COUNTRY_UPDATE + CAC + 30 s):
+          // the helper stops itself first and releases the network lock cleanly.
+          await bounded(this.ap.alignChannel(target.channel, target.band, cacMs), budgets.apSwitchMs + this.scaled(this.config.network.apCountryUpdateMs + 45_000), 'AP channel switch');
         } catch (err) {
-          if (!(err instanceof TimeoutError)) throw err;
-          await this.failAndRollback(opId, plan, 'channel_alignment_failed', `The access point did not finish moving to channel ${target.channel} within its budget.`, ctx, actor);
-          return;
+          if (err instanceof TimeoutError) {
+            await this.failAndRollback(opId, plan, 'channel_alignment_failed', `The access point did not finish moving to channel ${target.channel} within its budget.`, ctx, actor);
+            return;
+          }
+          if (err instanceof ApStartFailure) {
+            this.logger.warn('connect: AP start failed', { channel: target.channel, failure: err.failure, phase: err.details.phase ?? null, diagnostic: err.details.diagnostic ?? null });
+            const dfsNote = target.dfs ? ' DFS for the access point is experimental; the channel was quarantined.' : '';
+            await this.failAndRollback(opId, plan, 'channel_alignment_failed', `${err.message}${dfsNote}`, ctx, actor);
+            return;
+          }
+          throw err;
         }
         stage('verifying_ap', 'Checking access point broadcast, address and DHCP');
         const check = await this.ap.verifyHealth(target.channel);
@@ -575,6 +618,15 @@ export class WifiService {
       if (linkIssues.length) {
         await this.failAndRollback(opId, plan, 'connection_failed', `Connection could not be verified: ${linkIssues.join('; ')}`, ctx, actor);
         return;
+      }
+      // The upstream router's country IE may change the regulatory domain right after association
+      // (observed: Kablonet announced CN → channel 100 disabled). Re-check the AP's permission.
+      if (target && (target.band === '5GHz' || target.band === '2.4GHz')) {
+        const blocked = await this.channelBlockedNow(target);
+        if (blocked) {
+          await this.failAndRollback(opId, plan, 'channel_alignment_failed', `After joining ${plan.ssid}, the access point may no longer use channel ${target.channel}: ${blocked}`, ctx, actor);
+          return;
+        }
       }
       const staFreq = outcome.link.frequencyMhz;
       if (staFreq) {
@@ -661,11 +713,28 @@ export class WifiService {
   }
 
   /**
-   * Rollback with verification, bounded by its own budget:
-   *   disconnect target → restore AP channel → restore Wi-Fi config → verify AP address + DHCP +
-   *   broadcast → verify Wi-Fi state and AP/STA channel consistency. If anything is not verified,
-   *   the independent guard runs its own rollback and everything is verified again. A rollback that
-   *   cannot be verified is reported as ROLLBACK_FAILED and the guard transaction stays open.
+   * Current (fresh) permission of the AP to use the target channel. Returns the reason when it
+   * is not allowed any more, null when it is. With independent radios nothing is blocked.
+   */
+  private async channelBlockedNow(target: { channel: number; band: ApBand }): Promise<string | null> {
+    const caps = await this.ap.radioCapabilities(true).catch(() => null);
+    if (!caps || caps.mode === 'dual' || caps.maxConcurrentChannels > 1) return null;
+    const ch = caps.channels.find((c) => c.channel === target.channel && c.band === target.band);
+    if (!ch) return `channel ${target.channel} is not offered by the radio any more`;
+    if (ch.apAllowed) return null;
+    const note = caps.regulatory?.note ? ` ${caps.regulatory.note}` : '';
+    return `${ch.apReason ?? 'not allowed'}${note}`;
+  }
+
+  /**
+   * Rollback with verification, bounded by its own budget. Every step is recorded with its REAL
+   * outcome (ok / failed / timeout / skipped) and published while it runs:
+   *   disconnect target → move the AP back → restore the Wi-Fi configuration → verify.
+   * The first step that fails or times out hands the rest over to the independent network guard
+   * (its own systemd unit, own lock handling, own verification) instead of piling up more helper
+   * calls; the remaining panel steps are reported as skipped. Everything is verified again after
+   * the guard. A rollback that cannot be verified is reported as ROLLBACK_FAILED; the guard
+   * transaction stays open and the guard keeps retrying ("recovered later" is shown when it does).
    */
   private async failAndRollback(
     opId: string,
@@ -676,45 +745,86 @@ export class WifiService {
     actor: ActorContext,
   ): Promise<void> {
     const budgets = this.budgets();
+    const caps = await this.ap.radioCapabilities(true).catch(() => null);
     // Rolling back onto a DFS channel whose availability expired needs another CAC.
-    if (ctx.previousRadio) {
-      const caps = await this.ap.radioCapabilities(true).catch(() => null);
-      const prevCh = caps?.channels.find((c) => c.channel === ctx.previousRadio!.channel && c.band === ctx.previousRadio!.band);
-      if (prevCh?.radar && prevCh.dfsState !== 'available') budgets.rollbackMs += this.scaled(prevCh.cacMs ?? 60_000);
-    }
+    const prevCh = ctx.previousRadio ? caps?.channels.find((c) => c.channel === ctx.previousRadio!.channel && c.band === ctx.previousRadio!.band) : undefined;
+    if (prevCh?.radar && prevCh.dfsState !== 'available') budgets.rollbackMs += this.scaled(prevCh.cacMs ?? 60_000);
     const r0 = this.clock.monoNow();
     const left = () => Math.max(1, budgets.rollbackMs - (this.clock.monoNow() - r0));
     const issues: string[] = [];
+    const steps: RollbackStepDto[] = [];
+    const publish = () => this.operations.update(opId, { result: { ...this.partialResult(plan, reason), rollbackSteps: steps.map((x) => ({ ...x })) } });
     const update = (s: string, m: string) => this.operations.update(opId, { stage: s, message: m });
-    const attempt = async (label: string, fn: () => Promise<void>) => {
+    let handOver = false;
+
+    const skip = (id: string, detail: string) => {
+      steps.push({ id, label: ROLLBACK_STEP_LABELS[id] ?? id, status: 'skipped', detail, durationMs: null, source: 'panel' });
+      publish();
+    };
+    /** Runs one panel step; a failure or timeout hands the remaining work to the guard. */
+    const step = async (id: string, fn: () => Promise<string | void>, maxMs = ROLLBACK_STEP_MAX_MS): Promise<boolean> => {
+      if (handOver) {
+        skip(id, 'Handed over to the independent network guard');
+        return false;
+      }
+      const entry: RollbackStepDto = { id, label: ROLLBACK_STEP_LABELS[id] ?? id, status: 'running', detail: null, durationMs: null, source: 'panel' };
+      steps.push(entry);
+      publish();
+      const t0 = this.clock.monoNow();
       try {
-        await withTimeout(fn(), left(), `${label} exceeded the rollback budget`);
+        const detail = await withTimeout(fn(), Math.min(left(), this.scaled(maxMs)), `${entry.label} timed out`);
+        Object.assign(entry, { status: 'ok', detail: detail || null });
+        return true;
       } catch (err) {
-        issues.push(`${label}: ${(err as Error).message}`);
-        this.logger.error(`Rollback step failed: ${label}`, { error: (err as Error).message });
+        const timeout = err instanceof TimeoutError || (err as { kind?: string }).kind === 'timeout';
+        Object.assign(entry, { status: timeout ? 'timeout' : 'failed', detail: (err as Error).message });
+        issues.push(`${entry.label}: ${(err as Error).message}`);
+        this.logger.error(`Rollback step ${timeout ? 'timed out' : 'failed'}: ${id}`, { error: (err as Error).message });
+        handOver = ctx.txnOpen;
+        return false;
+      } finally {
+        entry.durationMs = Math.round(this.clock.monoNow() - t0);
+        publish();
       }
     };
 
     update(reason, message);
     update('rolling_back', 'Disconnecting from the target network');
-    if (ctx.snapshot) await attempt('disconnect target', () => this.provider.abort());
+    if (ctx.snapshot) await step('disconnect_target', () => this.provider.abort(), 20_000);
 
     const prev = ctx.previousRadio;
     if (prev) {
       const radio = await this.ap.currentRadio().catch(() => null);
-      // No AP restart when the radio is still where it was before.
-      if (!radio || radio.channel !== prev.channel || radio.band !== prev.band) {
+      const health = await this.ap.getHealth().catch(() => null);
+      if (radio && radio.channel === prev.channel && radio.band === prev.band && health?.broadcasting) {
+        // No AP restart when the radio is still where it was before and broadcasting.
+        skip('restore_ap', `The access point is still on channel ${prev.channel}`);
+      } else if (prevCh && !prevCh.apAllowed) {
+        // The previous channel is not allowed any more (quarantine / regulatory): only the guard's
+        // safe-channel logic may choose another one.
+        skip('restore_ap', `Previous channel ${prev.channel} is not allowed any more (${prevCh.apReason ?? 'not allowed'}); the guard picks the last verified safe channel`);
+        handOver = ctx.txnOpen;
+      } else {
         update('restoring_ap', `Moving the access point back to channel ${prev.channel}`);
-        await attempt('restore AP channel', () => this.ap.alignChannel(prev.channel, prev.band));
+        await step(
+          'restore_ap',
+          async () => {
+            await this.ap.alignChannel(prev.channel, prev.band, prevCh?.radar && prevCh.dfsState !== 'available' ? (prevCh.cacMs ?? 60_000) : 0);
+            return `Channel ${prev.channel}`;
+          },
+          budgets.apSwitchMs + this.config.network.apCountryUpdateMs + (prevCh?.cacMs ?? 0),
+        );
       }
     }
     if (ctx.snapshot) {
       const snap = ctx.snapshot;
       update('restoring_wifi', snap.wasConnected ? `Restoring the connection to ${snap.ssid}` : 'Restoring the previous Wi-Fi configuration');
-      await attempt('restore Wi-Fi configuration', () => this.provider.restore(snap));
+      await step('restore_wifi', async () => {
+        await this.provider.restore(snap);
+        return snap.wasConnected ? `Reconnecting to ${snap.ssid}` : 'Previous configuration restored';
+      });
     }
 
-    update('verifying_rollback', 'Verifying access point address, DHCP, Wi-Fi state and channels');
     const verify = async (): Promise<{ problems: string[]; localOk: boolean }> => {
       const problems: string[] = [];
       if (ctx.snapshot) {
@@ -726,22 +836,69 @@ export class WifiService {
       const health = await this.ap.verifyLocalAccess();
       problems.push(...health.issues.map((i) => `local access: ${i}`));
       // Channel consistency: with a restored station connection the AP must share its real
-      // channel; without one, the AP must be back on its previous channel.
+      // channel; without one, the AP must be back on its previous channel (or the safe channel
+      // when the previous one is not allowed any more).
       const link = ctx.snapshot?.wasConnected ? await this.provider.getLink().catch(() => null) : null;
-      const expected = link?.state === 'connected' && link.frequencyMhz ? frequencyToChannel(link.frequencyMhz) : prev?.channel ?? null;
+      const prevAllowed = !prevCh || prevCh.apAllowed;
+      const expected = link?.state === 'connected' && link.frequencyMhz ? frequencyToChannel(link.frequencyMhz) : prevAllowed ? (prev?.channel ?? null) : null;
       if (expected !== null && health.radioChannel !== null && health.radioChannel !== expected) {
         problems.push(`AP radio is on channel ${health.radioChannel}, expected ${expected}`);
       }
       return { problems, localOk: health.healthy };
     };
 
-    let check = await verify();
-    let verified = issues.length === 0 && check.problems.length === 0;
+    let check: { problems: string[]; localOk: boolean } = { problems: [], localOk: false };
+    if (!handOver) {
+      update('verifying_rollback', 'Verifying access point address, DHCP, Wi-Fi state and channels');
+      const t0 = this.clock.monoNow();
+      check = await verify();
+      steps.push({
+        id: 'verify',
+        label: ROLLBACK_STEP_LABELS.verify!,
+        status: check.problems.length ? 'failed' : 'ok',
+        detail: check.problems.length ? check.problems.join('; ') : null,
+        durationMs: Math.round(this.clock.monoNow() - t0),
+        source: 'panel',
+      });
+      publish();
+    } else {
+      skip('verify', 'Handed over to the independent network guard');
+    }
+    let verified = issues.length === 0 && !handOver && check.problems.length === 0;
+
     if (!verified && ctx.txnOpen) {
       update('guard_rollback', 'Rollback incomplete; running the independent network guard');
-      const guard = await this.guard.rollbackNow();
+      const g0 = this.clock.monoNow();
+      const guardEntry: RollbackStepDto = { id: 'guard_rollback', label: ROLLBACK_STEP_LABELS.guard_rollback!, status: 'running', detail: null, durationMs: null, source: 'guard' };
+      steps.push(guardEntry);
+      const guardSteps: RollbackStepDto[] = [];
+      const toDto = (gs: GuardRollbackStep[]) =>
+        gs.map((g) => ({ id: g.id, label: ROLLBACK_STEP_LABELS[g.id] ?? `Guard: ${g.id.replace(/_/g, ' ')}`, status: g.status, detail: g.detail, durationMs: g.durationMs, source: 'guard' as const }));
+      const syncGuard = (gs: GuardRollbackStep[]) => {
+        guardSteps.splice(0, guardSteps.length, ...toDto(gs));
+        steps.splice(steps.indexOf(guardEntry) + 1, steps.length, ...guardSteps);
+        publish();
+      };
+      publish();
+      const guard = await this.guard.rollbackNow({ timeoutMs: Math.max(this.scaled(60_000), left()), reason: 'connect-failed', onProgress: syncGuard });
+      syncGuard(guard.steps);
+      Object.assign(guardEntry, {
+        status: guard.ok ? 'ok' : guard.stillRunning ? 'timeout' : 'failed',
+        detail: guard.detail,
+        durationMs: Math.round(this.clock.monoNow() - g0),
+      });
       if (!guard.ok) issues.push(`guard: ${guard.detail}`);
+      const v0 = this.clock.monoNow();
       check = await verify();
+      steps.push({
+        id: 'verify_after_guard',
+        label: ROLLBACK_STEP_LABELS.verify_after_guard!,
+        status: check.problems.length ? 'failed' : 'ok',
+        detail: check.problems.length ? check.problems.join('; ') : null,
+        durationMs: Math.round(this.clock.monoNow() - v0),
+        source: 'panel',
+      });
+      publish();
       verified = guard.ok && check.problems.length === 0;
       if (verified) ctx.txnOpen = false; // the guard closed the transaction
     }
@@ -752,7 +909,14 @@ export class WifiService {
       if (ctx.txnOpen) await this.guard.end(opId).catch(() => undefined);
     }
     void this.connectivity.refresh().catch(() => undefined);
-    this.logger.info('rollback: finished', { ssid: plan.ssid, reason, verified, rollbackMs: Math.round(this.clock.monoNow() - r0), issues: allIssues });
+    this.logger.info('rollback: finished', {
+      ssid: plan.ssid,
+      reason,
+      verified,
+      rollbackMs: Math.round(this.clock.monoNow() - r0),
+      issues: allIssues,
+      steps: steps.map((x) => `${x.id}:${x.status}`),
+    });
 
     const restoredSsid = verified && ctx.snapshot?.wasConnected ? ctx.snapshot.ssid : null;
     const result: WifiConnectResultDto = {
@@ -765,6 +929,8 @@ export class WifiService {
       rollbackIssues: allIssues,
       localAccessVerified: check.localOk,
       restoredSsid,
+      rollbackSteps: steps,
+      recoveredLater: null,
     };
     this.operations.finish(opId, 'failed', {
       stage: reason,
@@ -776,6 +942,56 @@ export class WifiService {
     // "No external Wi-Fi before" is a valid rollback result. If the station later joins a network
     // on its own (auto-connect), that is tracked separately.
     if (verified && ctx.snapshot && !ctx.snapshot.wasConnected) this.watchPostRollbackAutoConnect(plan.ssid);
+  }
+
+  private partialResult(plan: ConnectPlan, reason: WifiConnectOutcome): WifiConnectResultDto {
+    return {
+      outcome: reason,
+      ssid: plan.ssid,
+      ipAddress: null,
+      savedNetworkId: plan.saved?.id ?? null,
+      rolledBack: false,
+      rollbackVerified: false,
+      rollbackIssues: [],
+      localAccessVerified: false,
+      restoredSsid: null,
+      recoveredLater: null,
+    };
+  }
+
+  /**
+   * An unverified rollback that the independent guard completed later: once the transaction is
+   * closed and local access is healthy, the failed operation is annotated ("recovered later") so
+   * the UI does not keep showing a broken state.
+   */
+  async markLaterRecoveries(): Promise<number> {
+    const candidates = this.operations
+      .recent(20)
+      .filter((o) => o.type === 'wifi.connect' && o.status === 'failed' && o.errorCode === 'ROLLBACK_FAILED')
+      .filter((o) => !(o.result as WifiConnectResultDto | null)?.recoveredLater);
+    if (!candidates.length) return 0;
+    const pending = await this.guard.pending().catch(() => undefined);
+    if (pending === undefined) return 0;
+    const health = await this.ap.getHealth().catch(() => null);
+    let n = 0;
+    for (const op of candidates) {
+      if (pending && pending.id === op.id) continue; // still open: the guard keeps trying
+      if (!health?.healthy) continue;
+      const prev = (op.result as WifiConnectResultDto | null) ?? this.partialResult({ ssid: '', saved: null } as unknown as ConnectPlan, 'connection_failed');
+      const at = nowIso();
+      const detail = `The network guard completed the rollback; local access verified (access point on channel ${health.radioChannel ?? '?'}).`;
+      this.operations.update(op.id, {
+        result: {
+          ...prev,
+          localAccessVerified: true,
+          recoveredLater: { at, detail },
+          rollbackSteps: [...(prev.rollbackSteps ?? []), { id: 'later_recovery', label: ROLLBACK_STEP_LABELS.later_recovery!, status: 'recovered', detail, durationMs: null, source: 'guard' }],
+        },
+      });
+      this.audit.record('wifi.connect.recovered_later', SYSTEM_ACTOR, prev.ssid, { operationId: op.id });
+      n++;
+    }
+    return n;
   }
 
   private watchPostRollbackAutoConnect(failedSsid: string): void {
@@ -810,10 +1026,11 @@ export class WifiService {
     try {
       const pending = await this.guard.pending();
       if (!pending) return { ok: true, detail: 'No pending recovery', localAccess: (await this.ap.verifyLocalAccess()).healthy };
-      const result = await this.guard.rollbackNow();
+      const result = await this.guard.rollbackNow({ reason: 'manual' });
       const health = await this.ap.verifyLocalAccess();
-      this.audit.record(result.ok ? 'network.recovery.succeeded' : 'network.recovery.failed', actor, null, { detail: result.detail });
-      return { ...result, localAccess: health.healthy };
+      this.audit.record(result.ok ? 'network.recovery.succeeded' : 'network.recovery.failed', actor, null, { detail: result.detail, steps: result.steps.map((x) => `${x.id}:${x.status}`) });
+      if (result.ok) await this.markLaterRecoveries().catch(() => 0);
+      return { ok: result.ok, detail: result.detail, localAccess: health.healthy };
     } finally {
       this.lock.release(NETWORK_LOCK, owner);
     }

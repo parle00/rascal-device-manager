@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import type { RadioCapabilitiesDto } from '../../src/shared/types';
+import type { RadioCapabilitiesDto, RegulatoryInfoDto } from '../../src/shared/types';
 import { parseChronyTracking, parseIwPhy, parseIwReg, parseRouteGetDev, parseWiphy } from '../../src/server/providers/linux/parsers';
-import { assessChannel, buildChannels, looksLikeSameRouter, ssidFamily } from '../../src/server/services/channelPolicy';
+import { assessChannel, buildChannels, classifyAlpha2, looksLikeSameRouter, ssidFamily } from '../../src/server/services/channelPolicy';
 import { classifyTlsError } from '../../src/server/providers/linux/internetProbe';
 
 /** Excerpt modelled on `iw phy phy0 info` of the investigated Raspberry Pi 4 (BCM4345/6, brcmfmac 7.45.265). */
@@ -43,11 +43,41 @@ const IW_PHY = `Wiphy phy0
 		* [ DFS_OFFLOAD ]: DFS offload
 `;
 
+const regTR = (alpha2 = 'TR', dfsRegion: string | null = 'DFS-ETSI'): RegulatoryInfoDto => ({
+  global: { alpha2, dfsRegion, kind: classifyAlpha2(alpha2) },
+  phy: { alpha2: '99', dfsRegion: 'DFS-UNSET', kind: 'driver', selfManaged: false },
+  configuredCountry: 'TR',
+  matchesConfigured: alpha2 === 'TR',
+  countryIeSuspected: alpha2 !== 'TR' && alpha2 !== '00',
+  note: null,
+  history: [],
+});
+
+/** Policy inputs; 1.1.3: DFS is an experimental opt-in (on here unless overridden). */
 const caps = (over: Partial<RadioCapabilitiesDto> = {}): RadioCapabilitiesDto => {
   const info = parseIwPhy(IW_PHY);
   const dfsOffload = over.dfsOffload ?? info.dfsOffload;
-  const base = { dfsOffload, country: over.country ?? 'TR', dfsMaxCacSeconds: 120 };
-  return { phy: 'phy0', country: 'TR', dfsRegion: 'DFS-ETSI', dfsOffload, channelSwitch: true, maxConcurrentChannels: 1, mode: 'shared', dfsMaxCacSeconds: 120, channels: buildChannels(info.channels, base), detectedAt: '', source: 'iw', ...over };
+  const regulatory = over.regulatory ?? regTR(over.country ?? 'TR');
+  const base = { dfsOffload, country: over.country ?? 'TR', dfsMaxCacSeconds: 120, dfsExperimental: over.dfsExperimental ?? true, regulatory, quarantine: over.quarantine ?? [] };
+  return {
+    phy: 'phy0',
+    country: 'TR',
+    dfsRegion: 'DFS-ETSI',
+    dfsOffload,
+    dfsOffloadVerified: null,
+    dfsExperimental: base.dfsExperimental,
+    regulatory,
+    quarantine: base.quarantine,
+    lastApStart: null,
+    channelSwitch: true,
+    maxConcurrentChannels: 1,
+    mode: 'shared',
+    dfsMaxCacSeconds: 120,
+    channels: buildChannels(info.channels, base),
+    detectedAt: '',
+    source: 'iw',
+    ...over,
+  };
 };
 const ap = { channel: 44, band: '5GHz' as const };
 const ch = (channel: number, frequencyMhz: number) => ({ channel, band: frequencyMhz > 3000 ? ('5GHz' as const) : ('2.4GHz' as const), frequencyMhz });
@@ -66,7 +96,7 @@ describe('dynamic hardware capability detection', () => {
   });
 
   it('parses iw reg, wiphy, route and chrony output', () => {
-    expect(parseIwReg('global\ncountry TR: DFS-ETSI\n\t(2400 - 2483 @ 40), (N/A, 20), (N/A)\n')).toEqual({ country: 'TR', dfsRegion: 'DFS-ETSI' });
+    expect(parseIwReg('global\ncountry TR: DFS-ETSI\n\t(2400 - 2483 @ 40), (N/A, 20), (N/A)\n')).toMatchObject({ country: 'TR', dfsRegion: 'DFS-ETSI', phy: null });
     expect(parseWiphy('Interface wlan0\n\tifindex 3\n\twiphy 0\n\ttype managed')).toBe('phy0');
     expect(parseRouteGetDev('[{"dst":"1.1.1.1","gateway":"192.168.0.1","dev":"wlan0","prefsrc":"192.168.0.13"}]')).toBe('wlan0');
     expect(parseRouteGetDev('[{"dst":"1.1.1.1","dev":"eth0"}]')).toBe('eth0');

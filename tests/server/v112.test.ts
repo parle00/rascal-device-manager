@@ -42,9 +42,12 @@ const networks = async (li: LoggedIn) => (await li.agent.get('/api/wifi/networks
 const wifiStatus = async (li: LoggedIn) => (await li.agent.get('/api/wifi/status').expect(200)).body.data as WifiStatusDto;
 const apStatus = async (li: LoggedIn) => (await li.agent.get('/api/access-point/status').expect(200)).body.data as AccessPointStatusDto;
 
-describe('DFS channels (hardware-dependent)', () => {
+/** 1.1.3: DFS for the AP is an experimental opt-in; these 1.1.2 scenarios run with it enabled, a CAC that completes and no foreign country IE. */
+const DFS_ON = { WIFI_DFS_EXPERIMENTAL: 'true', MOCK_DFS_START: 'ok', MOCK_COUNTRY_IE: 'none' };
+
+describe('DFS channels (hardware-dependent, experimental opt-in)', () => {
   it('joins a DFS network (channel 100) when the radio offloads radar detection, waiting for the CAC', async () => {
-    const { li, env } = await setup();
+    const { li, env } = await setup(DFS_ON);
     const net = (await networks(li)).find((n) => n.ssid === 'TURKSAT-KABLONET-5G-hRQy')!;
     expect(net).toMatchObject({ supported: true, channel: 100, apChannelImpact: 'band-change', dfs: { cacSeconds: 60 }, unsupportedReason: null });
 
@@ -61,7 +64,7 @@ describe('DFS channels (hardware-dependent)', () => {
   });
 
   it('without DFS offload: explains why, offers the 2.4 GHz network of the same modem, refuses the connection', async () => {
-    const { li } = await setup({ MOCK_RADIO_PROFILE: 'no-dfs' });
+    const { li } = await setup({ ...DFS_ON, MOCK_RADIO_PROFILE: 'no-dfs' });
     const all = await networks(li);
     const dfsNet = all.find((n) => n.ssid === 'TURKSAT-KABLONET-5G-hRQy')!;
     const sibling = all.find((n) => n.ssid === 'TURKSAT-KABLONET-2.4G-hRQy')!;
@@ -75,22 +78,22 @@ describe('DFS channels (hardware-dependent)', () => {
   });
 
   it('radar during the CAC → rollback to the previous channel and Wi-Fi; the channel is then blocked', async () => {
-    const { li, env } = await setup();
+    const { li, env } = await setup(DFS_ON);
     env.faults.radarDuringCac = true;
     const op = await connectAndWait(li, { ssid: 'TURKSAT-KABLONET-5G-hRQy', password: 'kablonet-5g' }, 15_000);
     expect(op.stage).toBe('channel_alignment_failed');
-    expect(op.message).toMatch(/radar detected or the channel availability check failed/);
+    expect(op.message).toMatch(/radar was detected/i);
     expect(op.result).toMatchObject({ rollbackVerified: true, restoredSsid: 'Rascal-Home', localAccessVerified: true });
     const ap = await apStatus(li);
     expect(ap.channel).toBe(6);
     expect(ap.health.healthy).toBe(true);
     const blocked = (await networks(li)).find((n) => n.ssid === 'TURKSAT-KABLONET-5G-hRQy')!;
     expect(blocked.supported).toBe(false);
-    expect(blocked.unsupportedReason).toMatch(/Radar was detected recently/);
+    expect(blocked.unsupportedReason).toMatch(/quarantine|Radar was detected recently/);
   });
 
   it('includes the CAC in the guard deadline', async () => {
-    const { li, env } = await setup();
+    const { li, env } = await setup(DFS_ON);
     const res = await li.agent.post('/api/wifi/connect').set('x-csrf-token', li.csrf).send({ ssid: 'TURKSAT-KABLONET-5G-hRQy', password: 'kablonet-5g' }).expect(202);
     await until(async () => env.txn, (t) => !!t);
     const remaining = (env.txn!.deadlineMono - ctx.container.clock.monoNow()) / 1000;
@@ -100,7 +103,7 @@ describe('DFS channels (hardware-dependent)', () => {
   });
 
   it('exposes the detected radio capabilities', async () => {
-    ctx = await createTestContext();
+    ctx = await createTestContext(DFS_ON);
     const li = await login(ctx);
     const caps = (await li.agent.get('/api/access-point/radio').expect(200)).body.data;
     expect(caps).toMatchObject({ country: 'TR', dfsRegion: 'DFS-ETSI', dfsOffload: true, maxConcurrentChannels: 1, mode: 'shared' });

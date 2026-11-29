@@ -461,8 +461,18 @@ export function parseIwPhy(output: string): PhyInfo {
       current.cacMs = Number(cac[1]);
       continue;
     }
+    // `iw phy <phy> channels` prints the flags on their own lines (one tab + two spaces).
+    if (/^\s+No IR\s*$/i.test(raw) || /^\s+Passive scan\s*$/i.test(raw) || /^\s+No IBSS\s*$/i.test(raw)) {
+      current.noIr = true;
+      continue;
+    }
+    if (/^\s+Radar detection\s*$/i.test(raw)) {
+      current.radar = true;
+      continue;
+    }
+    if (/^\s+(Maximum TX power|Channel widths|DFS|Allowed|No (HT40|80|160)|Indoor)/i.test(raw)) continue;
     // A non-indented or differently formatted line ends the per-frequency details.
-    if (!/^\s{3,}/.test(raw)) current = null;
+    if (!/^\s{3,}/.test(raw) && !/^\t {2}\S/.test(raw)) current = null;
   }
 
   let maxChannels = 1;
@@ -481,10 +491,122 @@ export function parseIwPhy(output: string): PhyInfo {
   };
 }
 
-/** Parses `iw reg get`: "country TR: DFS-ETSI" (first, i.e. global, entry). */
-export function parseIwReg(output: string): { country: string | null; dfsRegion: string | null } {
-  const m = output.match(/^country\s+([A-Z0-9]{2}):\s*(DFS-[A-Z]+|DFS-UNSET)?/m);
-  return { country: m?.[1] ?? null, dfsRegion: m?.[2] ?? null };
+export interface RegDomain {
+  alpha2: string;
+  dfsRegion: string | null;
+}
+
+/**
+ * Parses `iw reg get`. Modern iw prints a "global" section and one section per wiphy that has its
+ * own domain ("phy#0" or "phy#0 (self-managed)"); old iw prints only one "country XX:" line.
+ *   global
+ *   country 98: DFS-UNSET        ← intersection (user setting × country IE)
+ *   phy#0
+ *   country 99: DFS-UNSET        ← driver-built domain
+ * `country` / `dfsRegion` are the global values (compatibility).
+ */
+export function parseIwReg(output: string): { country: string | null; dfsRegion: string | null; global: RegDomain | null; phy: (RegDomain & { name: string; selfManaged: boolean }) | null } {
+  let section: 'global' | 'phy' | 'none' = 'none';
+  let phyName = '';
+  let selfManaged = false;
+  let global: RegDomain | null = null;
+  let phy: (RegDomain & { name: string; selfManaged: boolean }) | null = null;
+  for (const raw of output.split('\n')) {
+    const line = raw.trimEnd();
+    if (/^global\s*$/.test(line)) {
+      section = 'global';
+      continue;
+    }
+    const p = line.match(/^(phy#\d+)(\s*\(self-managed\))?\s*$/);
+    if (p) {
+      section = 'phy';
+      phyName = p[1]!;
+      selfManaged = !!p[2];
+      continue;
+    }
+    const c = line.match(/^country\s+([A-Z0-9]{2}):\s*(DFS-[A-Z]+)?/);
+    if (!c) continue;
+    const dom = { alpha2: c[1]!, dfsRegion: c[2] ?? null };
+    if (section === 'phy') {
+      if (!phy) phy = { ...dom, name: phyName, selfManaged };
+    } else if (!global) {
+      global = dom;
+    }
+  }
+  return { country: global?.alpha2 ?? null, dfsRegion: global?.dfsRegion ?? null, global, phy };
+}
+
+/** /run/rascal-helper/ap-start.status (written by rascal-ap-setup.sh / rascal-ap-ready.sh). */
+export function parseApStartStatus(text: string, uptimeSeconds: number): {
+  channel: number | null;
+  hwMode: string | null;
+  result: 'starting' | 'enabled' | 'failed';
+  phase: string | null;
+  failure: string | null;
+  phases: { state: string; atSeconds: number }[];
+  diagnostic: string | null;
+  fallbackFrom: number | null;
+  ageSeconds: number | null;
+} | null {
+  const kv = parseKeyValue(text);
+  if (!kv.RESULT || !['starting', 'enabled', 'failed'].includes(kv.RESULT)) return null;
+  const num = (v: string | undefined) => (v && /^\d+$/.test(v) ? Number(v) : null);
+  const at = num(kv.AT_MONO);
+  return {
+    channel: num(kv.CHANNEL),
+    hwMode: kv.HW_MODE || null,
+    result: kv.RESULT as 'starting' | 'enabled' | 'failed',
+    phase: kv.PHASE || null,
+    failure: kv.FAIL || null,
+    phases: (kv.PHASES ?? '')
+      .split(',')
+      .map((x) => x.match(/^([A-Z_]+)@(\d+)$/))
+      .filter((m): m is RegExpMatchArray => !!m)
+      .map((m) => ({ state: m[1]!, atSeconds: Number(m[2]) })),
+    diagnostic: kv.DIAG && /^[0-9A-Za-z_.-]+$/.test(kv.DIAG) ? kv.DIAG : null,
+    fallbackFrom: num(kv.FALLBACK_FROM),
+    ageSeconds: at !== null ? Math.max(0, Math.round(uptimeSeconds - at)) : null,
+  };
+}
+
+/** /run/rascal-helper/dfs.status: ALLOW_DFS, QUARANTINE="100:reason:remaining:count …", VERIFIED_*. */
+export function parseDfsStatus(text: string, uptimeSeconds: number): {
+  allowDfs: string | null;
+  quarantine: { channel: number; reason: string; remainingSeconds: number; count: number }[];
+  verified: { channel: number; at: string } | null;
+} {
+  const kv = parseKeyValue(text);
+  const published = Number(kv.PUBLISHED_MONO ?? NaN);
+  const elapsed = Number.isFinite(published) ? Math.max(0, uptimeSeconds - published) : 0;
+  const quarantine = (kv.QUARANTINE ?? '')
+    .split(/\s+/)
+    .map((e) => e.match(/^(\d{1,3}):([a-z0-9_-]+):(\d+):(\d+)$/))
+    .filter((m): m is RegExpMatchArray => !!m)
+    .map((m) => ({ channel: Number(m[1]), reason: m[2]!, remainingSeconds: Math.max(0, Math.round(Number(m[3]) - elapsed)), count: Number(m[4]) }))
+    .filter((q) => q.remainingSeconds > 0);
+  const vch = Number(kv.VERIFIED_CHANNEL ?? NaN);
+  return {
+    allowDfs: kv.ALLOW_DFS ?? null,
+    quarantine,
+    verified: Number.isFinite(vch) && kv.VERIFIED_AT ? { channel: vch, at: kv.VERIFIED_AT } : null,
+  };
+}
+
+/** /run/rascal-helper/rollback.status (guard progress, world-readable). */
+export function parseRollbackStatus(text: string): {
+  id: string | null;
+  state: 'queued' | 'running' | 'verified' | 'failed' | null;
+  steps: { id: string; status: string; ms: number | null; detail: string | null }[];
+  detail: string | null;
+} {
+  const lines = text.split('\n');
+  const kv = parseKeyValue(text);
+  const steps = lines
+    .map((l) => l.match(/^STEP=([a-z0-9_]+):(ok|failed|timeout|skipped|running):(\d*):?(.*)$/))
+    .filter((m): m is RegExpMatchArray => !!m)
+    .map((m) => ({ id: m[1]!, status: m[2]!, ms: m[3] ? Number(m[3]) * 1000 : null, detail: m[4] ? m[4].trim() || null : null }));
+  const state = kv.STATE && ['queued', 'running', 'verified', 'failed'].includes(kv.STATE) ? (kv.STATE as 'queued') : null;
+  return { id: kv.ID ?? null, state, steps, detail: kv.DETAIL || null };
 }
 
 /** `iw dev <if> info` → "wiphy 0" → "phy0". */
