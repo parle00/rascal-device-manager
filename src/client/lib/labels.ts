@@ -38,6 +38,7 @@ export const CONNECT_STAGE: Record<string, StageInfo> = {
   network_unavailable: { label: 'Network Unavailable', tone: 'danger' },
   connection_failed: { label: 'Connection Failed', tone: 'danger' },
   channel_alignment_failed: { label: 'Access Point Channel Change Failed', tone: 'danger' },
+  subnet_conflict: { label: 'Network Conflicts With the Device Network', tone: 'danger' },
   timeout: { label: 'Connection Timed Out', tone: 'danger' },
   rolling_back: { label: 'Disconnecting from the target network', tone: 'warning' },
   restoring_ap: { label: 'Restoring access point channel', tone: 'warning' },

@@ -15,16 +15,16 @@ Bu belge, Rascal Device Manager'ın gerçek Raspberry Pi üzerinde **Linux Mode*
 | Yerel AP arayüzü | `ap0` — hostapd (`rascal-ap.service`) |
 | Harici Wi-Fi arayüzü | `wlan0` — wpa_supplicant (`netplan-wpa-wlan0.service`, kalıcı yapılandırma `/etc/rascal-device-manager/wpa-wlan0.conf`) |
 | hostapd / dnsmasq yapılandırması | `/etc/rascal-device-manager/hostapd-ap0.conf`, `/etc/rascal-device-manager/dnsmasq-ap0.conf` |
-| AP başlangıç script'leri | `/usr/local/bin/rascal-ap-setup.sh` (arayüz + kanal), `/usr/local/bin/rascal-ap-ready.sh` (hostapd sonrası `192.168.1.1/24`) → ardından DHCP |
-| DHCP | dnsmasq (`rascal-dhcp.service`), aralık 192.168.1.10 – 192.168.1.200 |
-| Yerel IP / gateway | 192.168.1.1 |
+| AP başlangıç script'leri | `/usr/local/bin/rascal-ap-setup.sh` (arayüz + kanal), `/usr/local/bin/rascal-ap-ready.sh` (hostapd sonrası `192.168.50.1/24`) → ardından DHCP |
+| DHCP | dnsmasq (`rascal-dhcp.service`), aralık 192.168.50.10 – 192.168.50.200 |
+| Yerel IP / gateway | 192.168.50.1 |
 | Ağ yapılandırması | Netplan + systemd-networkd (NetworkManager bu arayüzleri yönetmiyor) |
 | Radyo | Tek fiziksel Wi-Fi çipi, AP + STA aynı anda → **iki arayüz aynı kanalı paylaşmak zorunda** |
 
 ```
                 ┌───────────── Raspberry Pi ─────────────┐
- Telefon/PC ))) │ ap0 (hostapd) 192.168.1.1              │
-  192.168.1.x   │   └─ dnsmasq DHCP                      │
+ Telefon/PC ))) │ ap0 (hostapd) 192.168.50.1              │
+  192.168.50.x   │   └─ dnsmasq DHCP                      │
                 │                                        │
                 │ Node.js (rascal kullanıcısı, port 80)  │
                 │   └─ sudo -n rascal-helper ──► root    │
@@ -75,9 +75,9 @@ sudo ./scripts/install.sh            # salt-okunur linux modu
 # veya: sudo ./scripts/install.sh --mock   (cihazda yalnızca arayüzü denemek için)
 ```
 
-## 4. Port 80 ve 192.168.1.1 üzerinden erişim
+## 4. Port 80 ve 192.168.50.1 üzerinden erişim
 
-Panel `http://192.168.1.1` adresinden açılmalıdır. 1024 altındaki portlar normalde root gerektirir. Kullanılan yöntem ve alternatifler:
+Panel `http://192.168.50.1` adresinden açılmalıdır. 1024 altındaki portlar normalde root gerektirir. Kullanılan yöntem ve alternatifler:
 
 | Yöntem | Açıklama | Durum |
 |---|---|---|
@@ -90,14 +90,35 @@ Panel `http://192.168.1.1` adresinden açılmalıdır. 1024 altındaki portlar n
 
 ```ini
 # /etc/rascal-device-manager/rascal.env
-HOST=192.168.1.1
+HOST=ap                          # = AP_ADDRESS in /etc/rascal-device-manager/ap-network.conf
 PORT=80
-ALLOWED_CLIENT_CIDRS=192.168.1.0/24
+ALLOWED_CLIENT_CIDRS=ap          # = AP subnet
 ```
 
-* `HOST=192.168.1.1` → panel yalnızca AP arayüzünde dinler; `wlan0`'ın katıldığı harici ağdan (ev/ofis ağı) **erişilemez**.
+* `HOST=ap` (192.168.50.1) → panel yalnızca AP arayüzünde dinler; `wlan0`'ın katıldığı harici ağdan (ev/ofis ağı) **erişilemez**.
 * `ALLOWED_CLIENT_CIDRS` → uygulama seviyesinde ikinci savunma hattı.
 * Servis açılışta `ap0` henüz IP almadıysa `EADDRNOTAVAIL` ile kapanır ve `Restart=always` sayesinde 3 sn sonra tekrar dener. Bunu istemiyorsanız `HOST=0.0.0.0` kullanın (bu durumda `ALLOWED_CLIENT_CIDRS` **mutlaka** ayarlanmalı) veya `sysctl net.ipv4.ip_nonlocal_bind=1`.
+
+### 4.1 AP ağı: tek merkezi dosya (1.1.4)
+
+`/etc/rascal-device-manager/ap-network.conf` (root:root 0644) yerel AP ağının **tek kaynağıdır**:
+
+```ini
+AP_ADDRESS=192.168.50.1/24
+AP_DHCP_START=192.168.50.10
+AP_DHCP_END=192.168.50.200
+```
+
+| Okuyan | Kullanım |
+|---|---|
+| Panel | `HOST=ap`, `ALLOWED_CLIENT_CIDRS=ap`, AP sağlık kontrolü, AP yapılandırma ekranı, uplink çakışma kontrolü |
+| `rascal-ap-ready.sh` / guard | `ap0` adresi (`rascal_ap_assign_address`: eski adresleri kaldırır), sağlık kontrolü |
+| Rollback / `ap-restore` | Başka subnet'e ait DHCP yedekleri **geri yüklenmez** |
+| `migrate-ap-network.sh` | `dnsmasq-ap0.conf` ve `rascal.env` bu dosyayla birlikte güncellenir |
+
+Dosya yoksa (henüz `update.sh` çalıştırılmamış eski kurulum) eski değerler korunur: `helper.conf` `AP_ADDRESS`, yoksa `dnsmasq-ap0.conf` aralığı. Yeni varsayılana sessiz geçiş olmaz. Adresi değiştirmenin tek güvenli yolu `scripts/migrate-ap-network.sh`'tir (plan → apply → confirm). Bu betik geçiş sırasında eski adresi korur ve onaylanmazsa otomatik geri döner.
+
+Uplink (wlan0) AP subnet'ine düşerse bağlantı `subnet_conflict` ile reddedilir. Kendiliğinden düşerse panelde uyarı görünür ve guard `status` çıktısında `uplink_conflict=` satırı yer alır.
 
 ## 5. Yönetilen yapılandırma dosyaları
 
@@ -146,7 +167,7 @@ Tek radyolu çipte (`brcmfmac`) `ap0` ve `wlan0` aynı anda farklı kanallarda �
    1. *backing_up* — wlan0 snapshot'ı (tüm ağların önceliği ve etkin/pasif durumu, `wpa-wlan0.conf` yedeği), AP kanalı; helper ile root'a ait **guard transaction** açılır
    2. *disconnecting* — `wpa_cli disconnect` (wpa_supplicant `select_network`/`reconnect` gelene kadar kendiliğinden bağlanmaz), `ip -4 addr flush dev wlan0` (eski adres yeni lease sanılamaz)
    3. *aligning_channel* — helper süreli bir **kanal override**'ı yazar, `hostapd-ap0.conf` kanalını değiştirir, `rascal-ap` yeniden başlar; `rascal-ap-setup.sh` override'ı kullanır
-   4. *verifying_ap* — servis + hostapd yayını + `ap0` üzerinde `192.168.1.1/24` + DHCP + `iw` ile gerçek kanal
+   4. *verifying_ap* — servis + hostapd yayını + `ap0` üzerinde `192.168.50.1/24` + DHCP + `iw` ile gerçek kanal
    5. *connecting / authenticating / obtaining_ip* — hedef ağ **yeni geçici kayıt** olarak eklenir; aynı SSID'li eski kayıt silinmez, hiçbir şey kalıcı kaydedilmez
    6. *verifying_connection* — `wpa_state=COMPLETED`, SSID eşleşmesi, BSSID'nin taramadaki ESS'e ait olması, adresin **bu denemede** alınmış olması, AP ve STA'nın gerçek kanallarının aynı olması (değilse yeniden hizalama)
    7. *verifying_internet* — wlan0 adresine bağlı TCP denemesi (Wi-Fi bağlantısından ayrı raporlanır)

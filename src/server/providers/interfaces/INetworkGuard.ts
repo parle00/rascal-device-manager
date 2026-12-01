@@ -51,6 +51,19 @@ export interface GuardRollbackOptions {
   onProgress?: (steps: GuardRollbackStep[]) => void;
 }
 
+/** Max. rollback attempts before a transaction is closed as failed (helper.conf ROLLBACK_MAX_ATTEMPTS). */
+export const GUARD_MAX_ROLLBACK_ATTEMPTS = 3;
+
+/** A transaction closed as FAILED after the attempt limit (terminal; record kept on the device). */
+export interface GuardFailureRecord {
+  id: string;
+  kind: string;
+  attempts: number;
+  failedAt: string | null;
+  fromPreviousBoot: boolean;
+  reason: string;
+}
+
 export interface INetworkGuard {
   initialize(): Promise<void>;
   dispose(): Promise<void>;
@@ -62,4 +75,8 @@ export interface INetworkGuard {
    * runs as its own systemd unit (survives a panel crash/restart); the caller polls its progress.
    */
   rollbackNow(options?: GuardRollbackOptions): Promise<GuardRollbackResult>;
+  /** The last terminal failure that has not been acknowledged yet. */
+  lastFailure(): Promise<GuardFailureRecord | null>;
+  /** Hide the terminal failure from the status (the record is kept). */
+  acknowledgeFailure(id: string): Promise<void>;
 }

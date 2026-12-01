@@ -28,7 +28,13 @@ HOSTAPD_CONF=/etc/rascal-device-manager/hostapd-ap0.conf
 DNSMASQ_CONF=/etc/rascal-device-manager/dnsmasq-ap0.conf
 WPA_CONF=/etc/rascal-device-manager/wpa-wlan0.conf
 WPA_CTRL=/run/wpa_supplicant
-AP_ADDRESS=192.168.1.1/24
+# The local AP network lives in ONE file shared with the panel: AP_NETWORK_CONF (see
+# rascal_load_ap_network). These are the defaults for new installations (1.1.4).
+AP_NETWORK_CONF=/etc/rascal-device-manager/ap-network.conf
+AP_ADDRESS=192.168.50.1/24
+AP_DHCP_START=192.168.50.10
+AP_DHCP_END=192.168.50.200
+AP_NETWORK_SOURCE=default
 AP_READY_SCRIPT=/usr/local/bin/rascal-ap-ready.sh
 DEFAULT_CHANNEL=6
 DEFAULT_HW_MODE=g
@@ -64,6 +70,11 @@ DFS_DEBUG=true
 HELPER_LOCK_WAIT=60
 # Upper bound for one independent rollback (guard).
 ROLLBACK_MAX_SECONDS=300
+# 1.1.4: a transaction whose rollback could not be verified is retried at most this many times
+# (at least ROLLBACK_RETRY_INTERVAL seconds apart). Then it is closed as FAILED (terminal): the
+# record is kept in /var/lib/rascal-helper/transaction.failed and the guard stops intervening.
+ROLLBACK_MAX_ATTEMPTS=3
+ROLLBACK_RETRY_INTERVAL=120
 # Time sync (chrony): minimum gap between bursts and between chrony restarts (seconds since boot).
 TIME_BURST_MIN_INTERVAL=60
 TIME_RESTART_MIN_INTERVAL=1800
@@ -96,6 +107,11 @@ QUARANTINE_FILE=$STATE_DIR/dfs-quarantine
 LAST_GOOD_FILE=$STATE_DIR/ap-last-good
 DFS_VERIFIED_FILE=$STATE_DIR/dfs-verified
 DIAG_DIR=$STATE_DIR/diag
+# 1.1.4
+TXN_FAILED_FILE=$STATE_DIR/transaction.failed
+WIFI_MGR_STATUS_FILE=$RUN_DIR/wifi-manager.status
+# AP network migration in progress: the old address is kept on ap0 until it is confirmed.
+AP_NET_TRANSITION_FILE=$RUN_DIR/ap-network.transition
 
 # --- time ---------------------------------------------------------------------------
 # The device has no RTC: the wall clock jumps when NTP syncs. Every deadline/expiry here uses
@@ -126,7 +142,7 @@ rascal_valid_channel() {
 
 # --- configuration ------------------------------------------------------------------
 rascal_load_conf() {
-  [[ -r "$RASCAL_CONF" ]] || return 0
+  [[ -r "$RASCAL_CONF" ]] || { rascal_load_ap_network; return 0; }
   [[ "$(stat -c '%u' "$RASCAL_CONF")" == "0" ]] || rascal_die "$RASCAL_CONF must be owned by root"
   local key value
   while IFS='=' read -r key value; do
@@ -137,9 +153,9 @@ rascal_load_conf() {
       AP_SERVICE|DHCP_SERVICE|WIFI_SERVICE) [[ "$value" =~ ^[a-zA-Z0-9@_.-]+\.service$ ]] && printf -v "$key" '%s' "$value" ;;
       HOSTAPD_CONF|DNSMASQ_CONF|WPA_CONF) [[ "$value" =~ ^/etc/rascal-device-manager/[a-zA-Z0-9_.-]+$ ]] && printf -v "$key" '%s' "$value" ;;
       WPA_CTRL) [[ "$value" =~ ^/run/[a-zA-Z0-9_./-]+$ ]] && WPA_CTRL="$value" ;;
-      AP_ADDRESS) [[ "$value" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}/[0-9]{1,2}$ ]] && AP_ADDRESS="$value" ;;
+      AP_ADDRESS) [[ "$value" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}/[0-9]{1,2}$ ]] && { AP_ADDRESS="$value"; AP_NETWORK_SOURCE=helper.conf; } ;;  # legacy (pre-1.1.4)
       AP_READY_SCRIPT) [[ "$value" =~ ^/usr/local/(s)?bin/[a-zA-Z0-9_.-]+$ ]] && AP_READY_SCRIPT="$value" ;;
-      DEFAULT_CHANNEL|STA_WAIT_SECONDS|DRIFT_DEBOUNCE_SECONDS|RECOVERY_MIN_INTERVAL|RECOVERY_BACKOFF|RECOVERY_MAX_QUICK|DFS_MAX_CAC_SECONDS|TIME_BURST_MIN_INTERVAL|TIME_RESTART_MIN_INTERVAL|COUNTRY_UPDATE_TIMEOUT|AP_ENABLE_TIMEOUT|CAC_MARGIN_SECONDS|DFS_QUARANTINE_SECONDS|HELPER_LOCK_WAIT|ROLLBACK_MAX_SECONDS) rascal_is_int "$value" && printf -v "$key" '%s' "$value" ;;
+      DEFAULT_CHANNEL|STA_WAIT_SECONDS|DRIFT_DEBOUNCE_SECONDS|RECOVERY_MIN_INTERVAL|RECOVERY_BACKOFF|RECOVERY_MAX_QUICK|DFS_MAX_CAC_SECONDS|TIME_BURST_MIN_INTERVAL|TIME_RESTART_MIN_INTERVAL|COUNTRY_UPDATE_TIMEOUT|AP_ENABLE_TIMEOUT|CAC_MARGIN_SECONDS|DFS_QUARANTINE_SECONDS|HELPER_LOCK_WAIT|ROLLBACK_MAX_SECONDS|ROLLBACK_MAX_ATTEMPTS|ROLLBACK_RETRY_INTERVAL) rascal_is_int "$value" && printf -v "$key" '%s' "$value" ;;
       ALLOW_DFS)
         case "$value" in
           experimental|false) ALLOW_DFS="$value" ;;
@@ -151,6 +167,99 @@ rascal_load_conf() {
       ALLOW_CHANGES) [[ "$value" == "true" || "$value" == "false" ]] && ALLOW_CHANGES="$value" ;;
     esac
   done < <(grep -E '^[A-Z_]+=' "$RASCAL_CONF" || true)
+  rascal_load_ap_network
+}
+
+# --- AP network (single source: ap-network.conf) ----------------------------------------------
+rascal_ip_to_int() { local IFS=.; local a b c d; read -r a b c d <<<"$1"; echo $(( (a << 24) | (b << 16) | (c << 8) | d )); }
+rascal_valid_ipv4() {
+  [[ "${1:-}" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]] || return 1
+  local o; for o in "${BASH_REMATCH[@]:1}"; do (( o <= 255 )) || return 1; done
+}
+rascal_ap_ip() { echo "${AP_ADDRESS%/*}"; }
+rascal_ap_prefix() { echo "${AP_ADDRESS#*/}"; }
+rascal_net_of() { # ip prefix → network as integer
+  local m=$(( (0xFFFFFFFF << (32 - $2)) & 0xFFFFFFFF ))
+  echo $(( $(rascal_ip_to_int "$1") & m ))
+}
+rascal_in_ap_subnet() { # ip
+  rascal_valid_ipv4 "$1" || return 1
+  [[ "$(rascal_net_of "$1" "$(rascal_ap_prefix)")" == "$(rascal_net_of "$(rascal_ap_ip)" "$(rascal_ap_prefix)")" ]]
+}
+rascal_subnets_overlap() { # ip1 prefix1 ip2 prefix2
+  local p=$(( $2 < $4 ? $2 : $4 ))
+  [[ "$(rascal_net_of "$1" "$p")" == "$(rascal_net_of "$3" "$p")" ]]
+}
+
+# Effective AP network: ap-network.conf (root-owned, shared with the panel) wins. Without it (a
+# pre-1.1.4 installation that has not run update.sh yet) the legacy values are kept: helper.conf
+# AP_ADDRESS, else the network of the managed dnsmasq range — never a silent switch to the new
+# default subnet.
+rascal_load_ap_network() {
+  local k v start="" end=""
+  if rascal_trusted_file "$AP_NETWORK_CONF"; then
+    while IFS='=' read -r k v; do
+      v="${v%\"}"; v="${v#\"}"
+      case "$k" in
+        AP_ADDRESS) [[ "$v" =~ ^[0-9.]+/[0-9]{1,2}$ ]] && rascal_valid_ipv4 "${v%/*}" && { AP_ADDRESS="$v"; AP_NETWORK_SOURCE=ap-network.conf; } ;;
+        AP_DHCP_START) rascal_valid_ipv4 "$v" && start="$v" ;;
+        AP_DHCP_END) rascal_valid_ipv4 "$v" && end="$v" ;;
+      esac
+    done < <(grep -E '^AP_(ADDRESS|DHCP_START|DHCP_END)=' "$AP_NETWORK_CONF" || true)
+    local base="${AP_ADDRESS%/*}"; base="${base%.*}"
+    AP_DHCP_START="${start:-$base.10}"; AP_DHCP_END="${end:-$base.200}"
+    return 0
+  fi
+  if [[ "$AP_NETWORK_SOURCE" == "default" && -f "$DNSMASQ_CONF" ]]; then
+    local range start; range="$(grep -E '^dhcp-range=' "$DNSMASQ_CONF" | head -n1 | cut -d= -f2-)"
+    start="$(tr ',' '\n' <<<"$range" | grep -E '^[0-9]+(\.[0-9]+){3}$' | head -n1 || true)"
+    if rascal_valid_ipv4 "$start"; then AP_ADDRESS="${start%.*}.1/24"; AP_NETWORK_SOURCE=dnsmasq-legacy; fi
+  fi
+  # DHCP range follows the address (.10–.200 of a /24) unless set explicitly in ap-network.conf.
+  if [[ "$AP_NETWORK_SOURCE" != "default" ]]; then
+    local base="${AP_ADDRESS%/*}"; base="${base%.*}"
+    AP_DHCP_START="$base.10"; AP_DHCP_END="$base.200"
+  fi
+}
+
+# Assigns the AP address to ap0 and removes any other global IPv4 address from it (an old one would
+# otherwise linger after an AP network change). During a migration (AP_NET_TRANSITION_FILE) the old
+# address stays until the change is confirmed, so existing sessions are not cut.
+rascal_ap_assign_address() {
+  ip link set "$AP_IF" up 2>/dev/null || true
+  ip addr replace "$AP_ADDRESS" dev "$AP_IF" || return 1
+  local keep="" a
+  [[ -f "$AP_NET_TRANSITION_FILE" ]] && keep="$(rascal_get_kv "$AP_NET_TRANSITION_FILE" OLD_ADDRESS)"
+  while read -r a; do
+    [[ -z "$a" || "$a" == "$AP_ADDRESS" || "$a" == "$keep" ]] && continue
+    ip addr del "$a" dev "$AP_IF" 2>/dev/null && rascal_log "removed stale address $a from $AP_IF (AP network is $AP_ADDRESS)"
+  done < <(ip -4 -o addr show dev "$AP_IF" scope global 2>/dev/null | awk '{ print $4 }')
+  return 0
+}
+
+# Does a dnsmasq configuration belong to the current AP network? (all addresses of dhcp-range,
+# listen-address and dhcp-option inside the AP subnet). Used before restoring backups, so an old
+# rollback record can never bring a previous subnet (e.g. 192.168.1.0/24) back.
+rascal_dnsmasq_matches_ap_network() { # file
+  local ip
+  while read -r ip; do
+    rascal_in_ap_subnet "$ip" || return 1
+  done < <(grep -E '^(dhcp-range|listen-address|dhcp-option)=' "$1" 2>/dev/null | grep -oE '([0-9]{1,3}\.){3}[0-9]{1,3}' | grep -vE '^255\.|^0\.0\.0\.0$' || true)
+  return 0
+}
+
+# Uplink (wlan0) network overlapping the AP network? Sets UPLINK_CONFLICT (text) and returns 0.
+rascal_uplink_conflict() {
+  UPLINK_CONFLICT=""
+  local a
+  while read -r a; do
+    [[ -n "$a" ]] || continue
+    if rascal_subnets_overlap "${a%/*}" "${a#*/}" "$(rascal_ap_ip)" "$(rascal_ap_prefix)"; then
+      UPLINK_CONFLICT="$WIFI_IF has $a, which overlaps the access point network $AP_ADDRESS"
+      return 0
+    fi
+  done < <(ip -4 -o addr show dev "$WIFI_IF" scope global 2>/dev/null | awk '{ print $4 }')
+  return 1
 }
 
 rascal_need_changes() {
@@ -759,10 +868,7 @@ rascal_ap_recover() {
   if (( H_BROADCAST )) && ! (( H_IP )); then
     if [[ -x "$AP_READY_SCRIPT" ]]; then timeout 30 "$AP_READY_SCRIPT" 8>&- || true; fi
     rascal_ap_health || true
-    if ! (( H_IP )); then
-      ip link set "$AP_IF" up 2>/dev/null || true
-      ip addr replace "$AP_ADDRESS" dev "$AP_IF" || true
-    fi
+    if ! (( H_IP )); then rascal_ap_assign_address || true; fi
   fi
   # dnsmasq binds to ap0: restart it after the AP came back (bounded, never blocks the caller long).
   timeout 30 systemctl restart "$DHCP_SERVICE" 8>&- || true
@@ -783,6 +889,8 @@ rascal_txn_read() {
   TXN_PREV_CHANNEL="$(rascal_get_kv "$TXN_FILE" PREV_CHANNEL)"
   TXN_PREV_HW_MODE="$(rascal_get_kv "$TXN_FILE" PREV_HW_MODE)"
   TXN_ATTEMPTS="$(rascal_get_kv "$TXN_FILE" ATTEMPTS)"
+  TXN_LAST_ATTEMPT="$(rascal_get_kv "$TXN_FILE" LAST_ATTEMPT_MONO)"
+  TXN_LAST_DETAIL="$(rascal_get_kv "$TXN_FILE" LAST_DETAIL)"
   [[ "$TXN_DEADLINE" =~ ^[0-9]+$ ]] || TXN_DEADLINE=0
   [[ "$TXN_ATTEMPTS" =~ ^[0-9]+$ ]] || TXN_ATTEMPTS=0
   TXN_FROM_PREVIOUS_BOOT=0
@@ -790,14 +898,35 @@ rascal_txn_read() {
   TXN_REMAINING=0
   (( TXN_FROM_PREVIOUS_BOOT )) || TXN_REMAINING=$(( TXN_DEADLINE - $(rascal_uptime) ))
   (( TXN_REMAINING > 0 )) || TXN_REMAINING=0
+  # The time of the last attempt only counts within the same boot (monotonic clock).
+  [[ "$TXN_LAST_ATTEMPT" =~ ^[0-9]+$ ]] && (( ! TXN_FROM_PREVIOUS_BOOT )) || TXN_LAST_ATTEMPT=""
   [[ -n "$TXN_KIND" && -n "$TXN_ID" ]]
 }
 
 rascal_txn_expired() { (( TXN_FROM_PREVIOUS_BOOT || TXN_REMAINING <= 0 )); }
 
-rascal_txn_write() { # kind id deadline_mono wifi_backup ap_backup prev_channel prev_hw attempts [boot_id]
+rascal_txn_write() { # kind id deadline_mono wifi_backup ap_backup prev_channel prev_hw attempts [boot_id] [last_attempt_mono] [last_detail]
   rascal_ensure_dirs
-  rascal_write_kv_file "$TXN_FILE" 0600 "KIND=$1" "ID=$2" "BOOT_ID=${9:-$(rascal_boot_id)}" "DEADLINE_MONO=$3" "WIFI_BACKUP=$4" "AP_BACKUP=$5" "PREV_CHANNEL=$6" "PREV_HW_MODE=$7" "ATTEMPTS=$8"
+  local detail="${11:-}"; detail="${detail//$'\n'/ }"
+  rascal_write_kv_file "$TXN_FILE" 0600 "KIND=$1" "ID=$2" "BOOT_ID=${9:-$(rascal_boot_id)}" "DEADLINE_MONO=$3" "WIFI_BACKUP=$4" "AP_BACKUP=$5" "PREV_CHANNEL=$6" "PREV_HW_MODE=$7" "ATTEMPTS=$8" \
+    "LAST_ATTEMPT_MONO=${10:-}" "LAST_DETAIL=${detail:0:300}"
+  rascal_txn_publish
+}
+
+# Terminal state: the rollback could not be verified ROLLBACK_MAX_ATTEMPTS times (or the record is
+# older than that limit, e.g. 16 attempts left over from another installation). The record is
+# archived (kept, never silently dropped), the open transaction is closed and the guard returns
+# to plain local-access supervision — no further rollbacks, no AP restarts because of it.
+rascal_txn_give_up() { # reason
+  rascal_ensure_dirs
+  local now_wall; now_wall="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  rascal_write_kv_file "$TXN_FAILED_FILE" 0600 "KIND=$TXN_KIND" "ID=$TXN_ID" "BOOT_ID=$TXN_BOOT_ID" "FROM_PREVIOUS_BOOT=$TXN_FROM_PREVIOUS_BOOT" \
+    "ATTEMPTS=$TXN_ATTEMPTS" "WIFI_BACKUP=${TXN_WIFI_BACKUP:--}" "AP_BACKUP=${TXN_AP_BACKUP:--}" "PREV_CHANNEL=${TXN_PREV_CHANNEL:--}" "PREV_HW_MODE=${TXN_PREV_HW_MODE:--}" \
+    "FAILED_AT=$now_wall" "FAILED_BOOT_ID=$(rascal_boot_id)" "REASON=${1//$'\n'/ }" "LAST_DETAIL=${TXN_LAST_DETAIL:-}" "ACKED=0"
+  [[ -f "$ROLLBACK_STATUS_FILE" ]] && cp -p "$ROLLBACK_STATUS_FILE" "$TXN_FAILED_FILE.rollback" 2>/dev/null || true
+  rm -f "$TXN_FILE"
+  rascal_override_clear
+  rascal_log "transaction $TXN_KIND $TXN_ID closed as FAILED after $TXN_ATTEMPTS rollback attempt(s): $1 — record kept in $TXN_FAILED_FILE; no further automatic rollbacks"
   rascal_txn_publish
 }
 
@@ -812,8 +941,49 @@ rascal_txn_publish() {
       "REMAINING=$TXN_REMAINING" "FROM_PREVIOUS_BOOT=$TXN_FROM_PREVIOUS_BOOT" "WIFI_BACKUP=${TXN_WIFI_BACKUP:--}" "AP_BACKUP=${TXN_AP_BACKUP:--}" \
       "PREV_CHANNEL=${TXN_PREV_CHANNEL:--}" "PREV_HW_MODE=${TXN_PREV_HW_MODE:--}" "ATTEMPTS=$TXN_ATTEMPTS"
   else
-    rascal_write_kv_file "$TXN_STATUS_FILE" 0644 "none"
+    local lines=("none")
+    # The last terminal failure (until acknowledged in the panel) — no secrets.
+    if rascal_trusted_file "$TXN_FAILED_FILE" && [[ "$(rascal_get_kv "$TXN_FAILED_FILE" ACKED)" != "1" ]]; then
+      lines+=("LAST_FAILED_ID=$(rascal_get_kv "$TXN_FAILED_FILE" ID)" "LAST_FAILED_KIND=$(rascal_get_kv "$TXN_FAILED_FILE" KIND)" \
+        "LAST_FAILED_ATTEMPTS=$(rascal_get_kv "$TXN_FAILED_FILE" ATTEMPTS)" "LAST_FAILED_AT=$(rascal_get_kv "$TXN_FAILED_FILE" FAILED_AT)" \
+        "LAST_FAILED_PREVIOUS_BOOT=$(rascal_get_kv "$TXN_FAILED_FILE" FROM_PREVIOUS_BOOT)" "LAST_FAILED_REASON=$(rascal_get_kv "$TXN_FAILED_FILE" REASON)")
+    fi
+    rascal_write_kv_file "$TXN_STATUS_FILE" 0644 "${lines[@]}"
   fi
+}
+
+# --- Wi-Fi manager detection ---------------------------------------------------------------
+# Which mechanism really manages the station interface? Sets
+#   WIFI_MGR       service | networkmanager | wpa-ctrl | none
+#   WIFI_MGR_UNIT  the systemd unit that may be restarted (only for "service"; never NetworkManager
+#                  or the shared wpa_supplicant.service)
+#   WIFI_CTRL_OK   1 when wpa_cli reaches the supplicant of WIFI_IF through WPA_CTRL
+#   WIFI_CONF_USED 1 when a running wpa_supplicant was started with WPA_CONF (-c)
+# A configured WIFI_SERVICE that is not installed (e.g. netplan-wpa-wlan0.service after moving the
+# system to another disk with NetworkManager) is never restarted.
+rascal_unit_loaded() { [[ "$(systemctl show -p LoadState --value "$1" 2>/dev/null || true)" == "loaded" ]]; }
+
+rascal_nm_manages_wifi() {
+  systemctl is-active --quiet NetworkManager.service 2>/dev/null || return 1
+  command -v nmcli >/dev/null 2>&1 || return 0   # NM active, cannot ask: assume it manages wlan0 (do less, not more)
+  local st; st="$(timeout 5 nmcli -g GENERAL.STATE device show "$WIFI_IF" 2>/dev/null | head -n1 || true)"
+  [[ -n "$st" && "$st" != *unmanaged* ]]
+}
+
+rascal_wifi_manager() {
+  WIFI_MGR=none; WIFI_MGR_UNIT=""; WIFI_CTRL_OK=0; WIFI_CONF_USED=0
+  local cand
+  for cand in "$WIFI_SERVICE" "netplan-wpa-${WIFI_IF}.service" "wpa_supplicant@${WIFI_IF}.service"; do
+    if rascal_unit_loaded "$cand" && systemctl is-active --quiet "$cand" 2>/dev/null; then WIFI_MGR=service; WIFI_MGR_UNIT="$cand"; break; fi
+  done
+  if [[ "$WIFI_MGR" == "none" ]] && rascal_nm_manages_wifi; then WIFI_MGR=networkmanager; fi
+  timeout 5 wpa_cli -p "$WPA_CTRL" -i "$WIFI_IF" ping 2>/dev/null | grep -q PONG && WIFI_CTRL_OK=1
+  [[ "$WIFI_MGR" == "none" ]] && (( WIFI_CTRL_OK )) && WIFI_MGR=wpa-ctrl
+  pgrep -af wpa_supplicant 2>/dev/null | grep -qF -- "$WPA_CONF" && WIFI_CONF_USED=1
+  rascal_ensure_dirs
+  rascal_write_kv_file "$WIFI_MGR_STATUS_FILE" 0644 "MANAGER=$WIFI_MGR" "UNIT=${WIFI_MGR_UNIT:--}" "CONFIGURED_SERVICE=$WIFI_SERVICE" \
+    "CONFIGURED_SERVICE_LOADED=$(rascal_unit_loaded "$WIFI_SERVICE" && echo 1 || echo 0)" "CTRL_OK=$WIFI_CTRL_OK" "CONF_USED=$WIFI_CONF_USED" "AT_MONO=$(rascal_uptime)" 2>/dev/null || true
+  return 0
 }
 
 # --- time synchronisation (chrony, no RTC) ---------------------------------------------
@@ -878,63 +1048,121 @@ rb_step() { # id status seconds detail
 rb_left() { echo $(( RB_START + ROLLBACK_MAX_SECONDS - $(rascal_uptime) )); }
 
 rascal_rollback() {
-  local reason="$1" t sta target_ch target_hw detail ok=1
+  local reason="$1" t sta target_ch target_hw detail ok=1 retry=0 now
   rascal_txn_read || { rascal_log "rollback: no open transaction"; return 0; }
   RB_STEPS=(); RB_START="$(rascal_uptime)"
-  rascal_rollback_publish running "started ($reason)"
-  rascal_log "rollback of $TXN_KIND $TXN_ID started ($reason, attempt $(( TXN_ATTEMPTS + 1 )))"
+  now="$RB_START"
+  (( TXN_ATTEMPTS > 0 )) && retry=1
+  # Terminal: never more than ROLLBACK_MAX_ATTEMPTS (also stops records left with a higher count).
+  if (( TXN_ATTEMPTS >= ROLLBACK_MAX_ATTEMPTS )); then
+    rascal_txn_give_up "rollback not verified after $TXN_ATTEMPTS attempt(s)${TXN_LAST_DETAIL:+: $TXN_LAST_DETAIL}"
+    rascal_rollback_publish failed "gave up after $TXN_ATTEMPTS attempt(s); record kept, local access is protected by the guard"
+    return 3
+  fi
+  # Retries are spaced out (same boot only); the guard timer calls again later.
+  if [[ -n "$TXN_LAST_ATTEMPT" ]] && (( now - TXN_LAST_ATTEMPT < ROLLBACK_RETRY_INTERVAL )) && [[ "$reason" != manual* ]]; then
+    return 2
+  fi
+  rascal_rollback_publish running "started ($reason, attempt $(( TXN_ATTEMPTS + 1 ))/$ROLLBACK_MAX_ATTEMPTS)"
+  rascal_log "rollback of $TXN_KIND $TXN_ID started ($reason, attempt $(( TXN_ATTEMPTS + 1 ))/$ROLLBACK_MAX_ATTEMPTS${TXN_FROM_PREVIOUS_BOOT:+, previous boot=$TXN_FROM_PREVIOUS_BOOT})"
+  rascal_wifi_manager
+  rascal_ap_health || true
+  local ap_ok_now=0; (( H_SERVICE && H_BROADCAST && H_IP && H_DHCP )) && ap_ok_now=1
 
   if [[ "$TXN_KIND" == "wifi.connect" ]]; then
+    # The interrupted connection only ever existed in memory (temporary network entry, never saved).
+    # After a reboot it is gone: disconnecting the station now would only cut a working connection.
     t="$(rascal_uptime)"
-    if timeout 10 wpa_cli -p "$WPA_CTRL" -i "$WIFI_IF" disconnect >/dev/null 2>&1; then rb_step wifi_disconnect ok $(( $(rascal_uptime) - t )) ""
-    else rb_step wifi_disconnect failed $(( $(rascal_uptime) - t )) "wpa_cli disconnect failed"; fi
-    ip -4 addr flush dev "$WIFI_IF" scope global 2>/dev/null || true
-    t="$(rascal_uptime)"
-    detail="configuration unchanged"
-    if [[ "$TXN_WIFI_BACKUP" =~ ^[0-9]{8}T[0-9]{6}$ && -f "$BACKUP_DIR/$TXN_WIFI_BACKUP.wpa.conf" ]]; then
-      cp -p "$BACKUP_DIR/$TXN_WIFI_BACKUP.wpa.conf" "$WPA_CONF"; detail="backup $TXN_WIFI_BACKUP restored"
-    fi
-    if timeout 15 wpa_cli -p "$WPA_CTRL" -i "$WIFI_IF" reconfigure 2>/dev/null | grep -q OK || timeout 60 systemctl restart "$WIFI_SERVICE" 8>&-; then
-      rb_step wifi_restore ok $(( $(rascal_uptime) - t )) "$detail"
+    if (( TXN_FROM_PREVIOUS_BOOT )); then
+      rb_step wifi_disconnect skipped 0 "transaction from an earlier boot: the interrupted connection no longer exists"
+    elif [[ "$WIFI_MGR" == "networkmanager" ]]; then
+      rb_step wifi_disconnect skipped 0 "NetworkManager manages $WIFI_IF; it is asked to reconnect below"
+    elif (( WIFI_CTRL_OK )) && timeout 10 wpa_cli -p "$WPA_CTRL" -i "$WIFI_IF" disconnect >/dev/null 2>&1; then
+      ip -4 addr flush dev "$WIFI_IF" scope global 2>/dev/null || true
+      rb_step wifi_disconnect ok $(( $(rascal_uptime) - t )) ""
     else
-      rb_step wifi_restore failed $(( $(rascal_uptime) - t )) "reconfigure failed ($detail)"; ok=0
+      rb_step wifi_disconnect skipped 0 "no wpa_supplicant control interface for $WIFI_IF"
     fi
+
+    t="$(rascal_uptime)"
+    local restored=0 backup="$BACKUP_DIR/$TXN_WIFI_BACKUP.wpa.conf"
+    if (( WIFI_CONF_USED )) && [[ "$TXN_WIFI_BACKUP" =~ ^[0-9]{8}T[0-9]{6}$ && -f "$backup" ]] && ! cmp -s "$backup" "$WPA_CONF"; then
+      cp -p "$backup" "$WPA_CONF"; restored=1
+    fi
+    case "$WIFI_MGR" in
+      service|wpa-ctrl)
+        if (( ! WIFI_CONF_USED )); then
+          rb_step wifi_restore skipped 0 "the running wpa_supplicant does not use $WPA_CONF; nothing to restore"
+        elif (( ! restored )) && (( TXN_FROM_PREVIOUS_BOOT )); then
+          rb_step wifi_restore skipped 0 "configuration already matches the backup"
+        elif (( WIFI_CTRL_OK )) && timeout 15 wpa_cli -p "$WPA_CTRL" -i "$WIFI_IF" reconfigure 2>/dev/null | grep -q OK; then
+          rb_step wifi_restore ok $(( $(rascal_uptime) - t )) "$( (( restored )) && echo "backup $TXN_WIFI_BACKUP restored" || echo "configuration reloaded")"
+        elif [[ -n "$WIFI_MGR_UNIT" ]] && timeout 60 systemctl restart "$WIFI_MGR_UNIT" 8>&-; then
+          rb_step wifi_restore ok $(( $(rascal_uptime) - t )) "restarted $WIFI_MGR_UNIT"
+        else
+          rb_step wifi_restore failed $(( $(rascal_uptime) - t )) "could not reload the Wi-Fi configuration (manager: $WIFI_MGR ${WIFI_MGR_UNIT:-})"; ok=0
+        fi ;;
+      networkmanager)
+        if timeout 30 nmcli device connect "$WIFI_IF" >/dev/null 2>&1; then
+          rb_step wifi_restore ok $(( $(rascal_uptime) - t )) "NetworkManager reconnected $WIFI_IF with its own profiles"
+        else
+          rb_step wifi_restore skipped $(( $(rascal_uptime) - t )) "NetworkManager manages $WIFI_IF (it reconnects on its own); no service restarted"
+        fi ;;
+      *)
+        rb_step wifi_restore skipped 0 "no Wi-Fi manager found for $WIFI_IF (configured $WIFI_SERVICE is not installed/active); nothing restarted" ;;
+    esac
   fi
 
   if [[ "$TXN_KIND" == "ap.config" && "$TXN_AP_BACKUP" =~ ^[0-9]{8}T[0-9]{6}$ && -f "$BACKUP_DIR/$TXN_AP_BACKUP.hostapd.conf" ]]; then
-    cp -p "$BACKUP_DIR/$TXN_AP_BACKUP.hostapd.conf" "$HOSTAPD_CONF"
-    [[ -f "$BACKUP_DIR/$TXN_AP_BACKUP.dnsmasq.conf" ]] && cp -p "$BACKUP_DIR/$TXN_AP_BACKUP.dnsmasq.conf" "$DNSMASQ_CONF"
-    rb_step ap_restore ok 0 "backup $TXN_AP_BACKUP restored"
-  fi
-
-  # Target channel: the previous one if the AP may still use it, else the last verified safe one.
-  target_ch="$(rascal_get_kv "$HOSTAPD_CONF" channel)"; target_hw="$(rascal_get_kv "$HOSTAPD_CONF" hw_mode)"
-  if rascal_valid_channel "$TXN_PREV_CHANNEL" "$TXN_PREV_HW_MODE"; then target_ch="$TXN_PREV_CHANNEL"; target_hw="$TXN_PREV_HW_MODE"; fi
-  if rascal_ap_channel_allowed "$target_ch" "$target_hw"; then
-    detail="channel $target_ch"
-  else
-    detail="channel $target_ch not allowed ($AP_DENY_REASON)"
-    rascal_safe_channel; target_ch="$SAFE_CH"; target_hw="$SAFE_HW"; detail+="; safe channel $target_ch"
-  fi
-  rascal_override_write "$target_ch" "$target_hw" 300
-  rascal_apply_channel "$target_ch" "$target_hw"
-  rb_step ap_channel ok 0 "$detail"
-
-  t="$(rascal_uptime)"
-  if rascal_ap_health && [[ "${H_CHANNEL:-}" == "$target_ch" ]]; then
-    rb_step ap_start skipped 0 "already AP-ENABLED on channel $target_ch"
-  elif (( $(rb_left) <= 0 )); then
-    rb_step ap_start skipped 0 "rollback deadline reached"; ok=0
-  elif rascal_ap_restart_tracked "$target_ch"; then
-    rb_step ap_start ok $(( $(rascal_uptime) - t )) "AP-ENABLED on channel $target_ch (${AP_PHASES:-})"
-  else
-    detail="${AP_FAIL:-failed} (${AP_PHASES:-no hostapd state})"
-    if [[ -n "${AP_FALLBACK_CH:-}" ]]; then
-      rb_step ap_start ok $(( $(rascal_uptime) - t )) "channel $target_ch: $detail; AP-ENABLED on fallback channel $AP_FALLBACK_CH"
-    elif rascal_ap_fallback_safe "${AP_FAIL:-rollback}" && rascal_ap_restart_tracked "$SAFE_CH"; then
-      rb_step ap_start ok $(( $(rascal_uptime) - t )) "channel $target_ch: $detail; AP-ENABLED on safe channel $SAFE_CH"
+    local dns_note=""
+    if [[ -f "$BACKUP_DIR/$TXN_AP_BACKUP.dnsmasq.conf" ]] && ! rascal_dnsmasq_matches_ap_network "$BACKUP_DIR/$TXN_AP_BACKUP.dnsmasq.conf"; then
+      dns_note="; DHCP backup belongs to another subnet (not $AP_ADDRESS) — current DHCP configuration kept"
+    elif [[ -f "$BACKUP_DIR/$TXN_AP_BACKUP.dnsmasq.conf" ]] && ! cmp -s "$BACKUP_DIR/$TXN_AP_BACKUP.dnsmasq.conf" "$DNSMASQ_CONF"; then
+      cp -p "$BACKUP_DIR/$TXN_AP_BACKUP.dnsmasq.conf" "$DNSMASQ_CONF"; dns_note="; DHCP configuration restored"
+    fi
+    if cmp -s "$BACKUP_DIR/$TXN_AP_BACKUP.hostapd.conf" "$HOSTAPD_CONF"; then
+      rb_step ap_restore skipped 0 "configuration already matches backup $TXN_AP_BACKUP$dns_note"
     else
-      rb_step ap_start failed $(( $(rascal_uptime) - t )) "$detail"; ok=0
+      cp -p "$BACKUP_DIR/$TXN_AP_BACKUP.hostapd.conf" "$HOSTAPD_CONF"
+      rb_step ap_restore ok 0 "backup $TXN_AP_BACKUP restored$dns_note"
+      ap_ok_now=0   # the configuration changed: the AP must be restarted with it
+    fi
+  fi
+
+  # A healthy access point is left alone after a reboot and on retries: interrupting working local
+  # access again cannot make a failed rollback succeed.
+  if (( ap_ok_now )) && (( TXN_FROM_PREVIOUS_BOOT || retry )); then
+    rb_step ap_channel skipped 0 "access point healthy on channel ${H_CHANNEL:-?}; not interrupted"
+  else
+    # Target channel: the previous one if the AP may still use it, else the last verified safe one.
+    target_ch="$(rascal_get_kv "$HOSTAPD_CONF" channel)"; target_hw="$(rascal_get_kv "$HOSTAPD_CONF" hw_mode)"
+    if rascal_valid_channel "$TXN_PREV_CHANNEL" "$TXN_PREV_HW_MODE"; then target_ch="$TXN_PREV_CHANNEL"; target_hw="$TXN_PREV_HW_MODE"; fi
+    if rascal_ap_channel_allowed "$target_ch" "$target_hw"; then
+      detail="channel $target_ch"
+    else
+      detail="channel $target_ch not allowed ($AP_DENY_REASON)"
+      rascal_safe_channel; target_ch="$SAFE_CH"; target_hw="$SAFE_HW"; detail+="; safe channel $target_ch"
+    fi
+    rascal_override_write "$target_ch" "$target_hw" 300
+    rascal_apply_channel "$target_ch" "$target_hw"
+    rb_step ap_channel ok 0 "$detail"
+
+    t="$(rascal_uptime)"
+    if rascal_ap_health && [[ "${H_CHANNEL:-}" == "$target_ch" ]]; then
+      rb_step ap_start skipped 0 "already AP-ENABLED on channel $target_ch"
+    elif (( $(rb_left) <= 0 )); then
+      rb_step ap_start skipped 0 "rollback deadline reached"; ok=0
+    elif rascal_ap_restart_tracked "$target_ch"; then
+      rb_step ap_start ok $(( $(rascal_uptime) - t )) "AP-ENABLED on channel $target_ch (${AP_PHASES:-})"
+    else
+      detail="${AP_FAIL:-failed} (${AP_PHASES:-no hostapd state})"
+      if [[ -n "${AP_FALLBACK_CH:-}" ]]; then
+        rb_step ap_start ok $(( $(rascal_uptime) - t )) "channel $target_ch: $detail; AP-ENABLED on fallback channel $AP_FALLBACK_CH"
+      elif rascal_ap_fallback_safe "${AP_FAIL:-rollback}" && rascal_ap_restart_tracked "$SAFE_CH"; then
+        rb_step ap_start ok $(( $(rascal_uptime) - t )) "channel $target_ch: $detail; AP-ENABLED on safe channel $SAFE_CH"
+      else
+        rb_step ap_start failed $(( $(rascal_uptime) - t )) "$detail"; ok=0
+      fi
     fi
   fi
 
@@ -945,10 +1173,14 @@ rascal_rollback() {
   # Only now let wlan0 reconnect: the AP is back on the previous channel.
   if [[ "$TXN_KIND" == "wifi.connect" ]]; then
     t="$(rascal_uptime)"
-    timeout 10 wpa_cli -p "$WPA_CTRL" -i "$WIFI_IF" reconnect >/dev/null 2>&1 || true
-    local i; for (( i = 0; i < 30 && $(rb_left) > 0; i++ )); do rascal_sta_channel >/dev/null && break; sleep 1; done
-    if sta="$(rascal_sta_channel)"; then rb_step wifi_reconnect ok $(( $(rascal_uptime) - t )) "station on channel $sta"
-    else rb_step wifi_reconnect ok $(( $(rascal_uptime) - t )) "no station connection (valid result when none existed or the previous network is out of reach)"; fi
+    if (( TXN_FROM_PREVIOUS_BOOT )) || [[ "$WIFI_MGR" == "networkmanager" || "$WIFI_MGR" == "none" ]]; then
+      rb_step wifi_reconnect skipped 0 "not needed (${WIFI_MGR}$( (( TXN_FROM_PREVIOUS_BOOT )) && echo ', earlier boot'))"
+    else
+      timeout 10 wpa_cli -p "$WPA_CTRL" -i "$WIFI_IF" reconnect >/dev/null 2>&1 || true
+      local i; for (( i = 0; i < 30 && $(rb_left) > 0; i++ )); do rascal_sta_channel >/dev/null && break; sleep 1; done
+      if sta="$(rascal_sta_channel)"; then rb_step wifi_reconnect ok $(( $(rascal_uptime) - t )) "station on channel $sta"
+      else rb_step wifi_reconnect ok $(( $(rascal_uptime) - t )) "no station connection (valid result when none existed or the previous network is out of reach)"; fi
+    fi
   fi
 
   t="$(rascal_uptime)"
@@ -959,13 +1191,21 @@ rascal_rollback() {
     rb_step guard_verify ok $(( $(rascal_uptime) - t )) "local access verified on channel ${H_CHANNEL:-?}"
     rascal_txn_clear
     rascal_rollback_publish verified "rollback completed and verified (AP radio channel ${H_CHANNEL:-?})"
-    rascal_log "rollback of $TXN_KIND $TXN_ID completed and verified (AP radio channel ${H_CHANNEL:-?}, station ${sta:-none})"
+    rascal_log "rollback of $TXN_KIND $TXN_ID completed and verified (AP radio channel ${H_CHANNEL:-?}, station ${sta:-none}, Wi-Fi manager $WIFI_MGR)"
     return 0
   fi
   rascal_ap_health || true
-  rb_step guard_verify failed $(( $(rascal_uptime) - t )) "${H_ISSUES% }"
-  rascal_txn_write "$TXN_KIND" "$TXN_ID" "$TXN_DEADLINE" "${TXN_WIFI_BACKUP:--}" "${TXN_AP_BACKUP:--}" "${TXN_PREV_CHANNEL:--}" "${TXN_PREV_HW_MODE:--}" "$(( TXN_ATTEMPTS + 1 ))" "$TXN_BOOT_ID"
-  rascal_rollback_publish failed "not verified: ${H_ISSUES% } — the guard keeps retrying"
-  rascal_log "rollback of $TXN_KIND $TXN_ID NOT verified: ${H_ISSUES% } — will retry"
+  local why; why="$(printf '%s\n' ${RB_STEPS[@]+"${RB_STEPS[@]}"} | awk -F: '$2 == "failed" { d = $0; sub(/^[^:]*:[^:]*:[^:]*:/, "", d); printf "%s%s: %s", sep, $1, d; sep = "; " }')"
+  [[ -n "$why" ]] || why="${H_ISSUES% }"
+  rb_step guard_verify failed $(( $(rascal_uptime) - t )) "$why"
+  TXN_ATTEMPTS=$(( TXN_ATTEMPTS + 1 )); TXN_LAST_DETAIL="$why"
+  if (( TXN_ATTEMPTS >= ROLLBACK_MAX_ATTEMPTS )); then
+    rascal_txn_give_up "rollback not verified after $TXN_ATTEMPTS attempt(s): $why"
+    rascal_rollback_publish failed "not verified ($why); gave up after $TXN_ATTEMPTS attempt(s) — record kept, local access stays protected by the guard"
+    return 3
+  fi
+  rascal_txn_write "$TXN_KIND" "$TXN_ID" "$TXN_DEADLINE" "${TXN_WIFI_BACKUP:--}" "${TXN_AP_BACKUP:--}" "${TXN_PREV_CHANNEL:--}" "${TXN_PREV_HW_MODE:--}" "$TXN_ATTEMPTS" "$TXN_BOOT_ID" "$(rascal_uptime)" "$why"
+  rascal_rollback_publish failed "not verified: $why — retry $(( TXN_ATTEMPTS + 1 ))/$ROLLBACK_MAX_ATTEMPTS in ≥${ROLLBACK_RETRY_INTERVAL}s"
+  rascal_log "rollback of $TXN_KIND $TXN_ID NOT verified (attempt $TXN_ATTEMPTS/$ROLLBACK_MAX_ATTEMPTS): $why"
   return 1
 }

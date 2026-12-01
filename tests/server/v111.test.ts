@@ -140,6 +140,11 @@ describe('reboot / interrupted transactions', () => {
     await ctx.container.providers.accessPoint.setChannel(1, '2.4GHz', { override: true });
 
     ctx.container.clock.simulateReboot('boot-after-power-loss');
+    // Boot: /run is empty again (no channel override) and rascal-ap-setup.sh starts the AP on its
+    // normal channel (no station yet → default channel 6). 1.1.4: the guard leaves this healthy AP alone.
+    env.ap.channelOverride = null;
+    await env.restartAp('boot');
+    const restartsAfterBoot = env.apRestarts;
     const pending = await ctx.container.providers.guard.pending();
     expect(pending).toMatchObject({ fromPreviousBoot: true, remainingSeconds: 0 });
 
@@ -148,6 +153,7 @@ describe('reboot / interrupted transactions', () => {
     expect(env.txn).toBeNull();
     expect(env.station.network?.ssid).toBe('Rascal-Home');
     expect(env.ap.runtimeChannel).toBe(6);
+    expect(env.apRestarts).toBe(restartsAfterBoot); // no AP interruption by the rollback
     await li.agent.get('/api/auth/me').expect(401); // session belonged to the previous boot
   });
 

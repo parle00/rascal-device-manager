@@ -306,6 +306,8 @@ export interface IpAddrInfo {
   ipv4: string | null;
   prefixLength: number | null;
   operState: string | null;
+  /** Every IPv4 address (ap0 carries old and new address during an AP network migration). */
+  ipv4All?: { address: string; prefixLength: number }[];
 }
 
 /** Parses `ip -j addr show dev <if>`. */
@@ -317,10 +319,11 @@ export function parseIpAddrJson(output: string): IpAddrInfo {
       addr_info?: { family: string; local: string; prefixlen: number }[];
     }[];
     const dev = list[0];
-    const v4 = dev?.addr_info?.find((a) => a.family === 'inet');
-    return { macAddress: dev?.address ?? null, ipv4: v4?.local ?? null, prefixLength: v4?.prefixlen ?? null, operState: dev?.operstate ?? null };
+    const all = (dev?.addr_info ?? []).filter((a) => a.family === 'inet').map((a) => ({ address: a.local, prefixLength: a.prefixlen }));
+    const v4 = all[0];
+    return { macAddress: dev?.address ?? null, ipv4: v4?.address ?? null, prefixLength: v4?.prefixLength ?? null, operState: dev?.operstate ?? null, ipv4All: all };
   } catch {
-    return { macAddress: null, ipv4: null, prefixLength: null, operState: null };
+    return { macAddress: null, ipv4: null, prefixLength: null, operState: null, ipv4All: [] };
   }
 }
 
@@ -397,6 +400,20 @@ export function parseGuardTxn(output: string): GuardTxnRecord | null {
     previousChannel: opt(kv.PREV_CHANNEL) ? Number(kv.PREV_CHANNEL) : null,
     previousHwMode: opt(kv.PREV_HW_MODE),
     attempts: Number(kv.ATTEMPTS ?? 0),
+  };
+}
+
+/** LAST_FAILED_* lines of the transaction status (terminal rollback failure, not yet acknowledged). */
+export function parseGuardFailure(output: string): { id: string; kind: string; attempts: number; failedAt: string | null; fromPreviousBoot: boolean; reason: string } | null {
+  const kv = parseKeyValue(output);
+  if (!kv.LAST_FAILED_ID || !/^[0-9a-f-]{36}$/i.test(kv.LAST_FAILED_ID)) return null;
+  return {
+    id: kv.LAST_FAILED_ID,
+    kind: kv.LAST_FAILED_KIND ?? 'unknown',
+    attempts: Number(kv.LAST_FAILED_ATTEMPTS ?? 0) || 0,
+    failedAt: kv.LAST_FAILED_AT || null,
+    fromPreviousBoot: kv.LAST_FAILED_PREVIOUS_BOOT === '1',
+    reason: kv.LAST_FAILED_REASON ?? '',
   };
 }
 

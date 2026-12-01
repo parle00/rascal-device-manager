@@ -53,13 +53,14 @@ Ek başlıklar (helmet): katı CSP (`default-src 'self'`, harici kaynak yok, `fr
 
 ## 5. Ağ seviyesi
 
-* Production'da `HOST=192.168.1.1`: panel yalnızca yerel AP arayüzünde dinler. `wlan0` ile bağlanılan ev/ofis ağından erişilemez.
-* `ALLOWED_CLIENT_CIDRS=192.168.1.0/24`: uygulama seviyesinde ikinci kontrol.
+* Production'da `HOST=ap` (AP adresi, `ap-network.conf`'tan; varsayılan 192.168.50.1): panel yalnızca yerel AP arayüzünde dinler. `wlan0` ile bağlanılan ev/ofis ağından erişilemez.
+* `ALLOWED_CLIENT_CIDRS=ap` (AP subnet'i, 192.168.50.0/24): uygulama seviyesinde ikinci kontrol.
+* (1.1.4) Uplink ağı AP subnet'iyle çakışırsa bağlantı `subnet_conflict` ile reddedilir ve geri alınır; aynı subnet'e iki rota hem yerel erişimi hem uplink'i bozar.
 * Panel hiçbir harici kaynağa bağımlı değildir (CDN, font, ikon servisi yok). Tek dış bağlantılar, Linux Mode'da İnternet erişimini test eden ve yalnızca wlan0 üzerinden gönderilen probe'lardır (`INTERNET_PROBES`: TCP, DNS, isteğe bağlı HTTPS — sertifika doğrulaması asla kapatılmaz; saat kaynaklı sertifika hataları ayrı raporlanır).
 
 ## 6. HTTP ile yerel erişim vs. HTTPS ile güvenli erişim
 
-Varsayılan kurulum `http://192.168.1.1` kullanır. Bu bilinçli bir tercihtir; farkları aşağıdadır.
+Varsayılan kurulum `http://192.168.50.1` kullanır. Bu bilinçli bir tercihtir; farkları aşağıdadır.
 
 ### HTTP (varsayılan)
 
@@ -78,7 +79,7 @@ Varsayılan kurulum `http://192.168.1.1` kullanır. Bu bilinçli bir tercihtir; 
 | | |
 |---|---|
 | Şifreleme | Uçtan uca TLS; aynı AP'deki diğer istemciler trafiği okuyamaz |
-| Sertifika sorunu | `192.168.1.1` gibi özel IP'ler veya `.local` adlar için genel bir CA sertifika vermez. Seçenekler: (a) cihazda üretilen kendinden imzalı sertifika — ilk erişimde tarayıcı uyarısı; (b) kendi yerel CA'nız — kök sertifikanın her istemciye yüklenmesi gerekir; (c) bir alan adınız varsa DNS-01 ile alınmış sertifika + yerel DNS kaydı (cihazın İnternet'siz çalışması nedeniyle yenileme zorlaşır) |
+| Sertifika sorunu | `192.168.50.1` gibi özel IP'ler veya `.local` adlar için genel bir CA sertifika vermez. Seçenekler: (a) cihazda üretilen kendinden imzalı sertifika — ilk erişimde tarayıcı uyarısı; (b) kendi yerel CA'nız — kök sertifikanın her istemciye yüklenmesi gerekir; (c) bir alan adınız varsa DNS-01 ile alınmış sertifika + yerel DNS kaydı (cihazın İnternet'siz çalışması nedeniyle yenileme zorlaşır) |
 | Yapılandırma | `COOKIE_SECURE=true` → `Secure` + `__Host-` cookie, HSTS ve `upgrade-insecure-requests` etkinleşir |
 
 **Önerilen HTTPS kurulumu (reverse proxy):** Node uygulaması `127.0.0.1:3000`'de, Caddy 443'te TLS sonlandırır.
@@ -89,17 +90,17 @@ HOST=127.0.0.1
 PORT=3000
 TRUST_PROXY=true
 COOKIE_SECURE=true
-ALLOWED_CLIENT_CIDRS=192.168.1.0/24
+ALLOWED_CLIENT_CIDRS=192.168.50.0/24
 ```
 
 ```caddyfile
 # /etc/caddy/Caddyfile
-https://192.168.1.1 {
+https://192.168.50.1 {
     tls internal          # Caddy'nin yerel CA'sı; kök sertifikayı istemcilere dağıtın
     reverse_proxy 127.0.0.1:3000
 }
-http://192.168.1.1 {
-    redir https://192.168.1.1{uri}
+http://192.168.50.1 {
+    redir https://192.168.50.1{uri}
 }
 ```
 

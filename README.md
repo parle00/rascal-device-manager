@@ -2,7 +2,7 @@
 
 Raspberry Pi tabanlı Rascal IoT cihazları için yerel, çevrimdışı çalışan cihaz yönetim paneli.
 
-Cihaz kendi Wi-Fi ağını (`Rascal-Device`) yayınlar. Kullanıcı bu ağa bağlanıp `http://192.168.1.1` adresinden giriş yapar; çevredeki Wi-Fi ağlarını tarayıp cihazı İnternet'e bağlar, yerel erişim noktasını, bağlı cihazları ve sistemi yönetir. Panel hiçbir şekilde İnternet bağlantısına ihtiyaç duymaz.
+Cihaz kendi Wi-Fi ağını (`Rascal-Device`) yayınlar. Kullanıcı bu ağa bağlanıp `http://192.168.50.1` adresinden giriş yapar; çevredeki Wi-Fi ağlarını tarayıp cihazı İnternet'e bağlar, yerel erişim noktasını, bağlı cihazları ve sistemi yönetir. Panel hiçbir şekilde İnternet bağlantısına ihtiyaç duymaz.
 
 | Katman | Teknoloji |
 |---|---|
@@ -104,7 +104,7 @@ Diğer simülasyonlar: AP değişikliği onaylanmazsa geri alınır; yeniden ba�
 npm test
 ```
 
-15 test dosyası, 190 test. Hiçbiri süreç başlatmaz veya cihaza erişmez:
+17 test dosyası, 220 test. Hiçbiri cihaza erişmez; shell kütüphanesi testleri yerel bash ile, cihaz komutları sahte fonksiyonlarla çalışır:
 
 - `auth.test.ts` — giriş/çıkış, cookie bayrakları, CSRF, cross-origin reddi, rate limit, parola değiştirme ve oturum iptali, boşta kalma süresi, production'da zorunlu parola değişimi ve rastgele ilk şifre
 - `wifi.test.ts` — tarama, başarılı bağlantı ve AP kanal takibi, yanlış şifre + rollback, İnternet'siz bağlantı, ağ bulunamadı, DHCP hatası, gizli ağ, desteklenmeyen ağlar, işlem kilidi, şifrelerin yanıtlarda bulunmaması, kayıtlı ağ öncelik/otomatik bağlanma/unutma, açılışta otomatik bağlanma
@@ -115,6 +115,8 @@ npm test
 - `v111.test.ts` — 43 sn el sıkışma sonrası başarılı DHCP, DHCP/kimlik doğrulama bütçeleri, toplam üst sınır, aynı kanalda AP restart yapılmaması, NTP ileri/geri saat sıçramaları (guard, oturum, giriş kilidi, AP onay sayacı), reboot sonrası eski transaction ve oturumlar, hostapd/fiziksel kanal uyumsuzluğu + debounce'lu senkronizasyon, otomatik STA yeniden bağlanması, restart döngüsü engeli, guard–panel kilidi, doğrulanamayan rollback + manuel kurtarma, 409'da operation ID
 - `radioPolicy.test.ts` — `iw phy`/`iw reg` ayrıştırma (BCM43455 örneği), AP/STA kanal kararı (disabled, No-IR, radar, DFS offload, `unavailable`, CAC sınırı), tek/çift radyo, aynı modem alternatifleri, saat kaynaklı TLS hatalarının sınıflanması
 - `v112.test.ts` — DFS kanalında CAC'lı bağlantı ve bütçeler, CAC sırasında radar + rollback, desteklenmeyen kanalda 422 + alternatifler, gecikmeli İnternet ve kesinti tespiti, tekrar takvimi, bayat probe'ların atılması, `checkedAt`, captive portal eşiği, İnternet yokken rollback olmaması, chrony senkronizasyonu (hız sınırı, restart koşulu), kilit/işlem tutarlılığı, istek birleştirme
+- `v114.test.ts` — 16 denemeli önceki açılış kaydının ağa dokunmadan kapatılması, en çok 3 deneme ve terminal durum, yeniden denemelerin aralıklı olması ve sağlıklı AP'yi kesmemesi, kurulu olmayan Wi-Fi servisinin yeniden başlatılmaması, NetworkManager tespiti (bash ile gerçek `rascal-common.sh`)
+- `apNetwork.test.ts` — merkezi AP ağı (`ap-network.conf`, `HOST=ap`), eski kurulumda sessiz adres değişmemesi, eski yedeklerin eski subnet'i geri getirememesi, geçişte çift adres, uplink/AP subnet çakışması
 - `v113.test.ts` — gerçek `iw phy channels`/`info` formatları, `iw reg get` 98/99, country IE ile kanal 100'ün kalkması ve doğrulanmış rollback, `COUNTRY_UPDATE` takılması → karantina + güvenli kanal + tek deneme, restart döngüsü engeli, adım sonuçlu bağımsız rollback ve "sonradan kurtarıldı", helper `--timeout` / SIGTERM / meşgul kilit (75), durum dosyaları, bash ile `rascal-common.sh` (kanal ayrıştırıcı, regülasyon, aşama takibi; yalnızca `state=ENABLED`)
 - `client/operationTracking.test.ts` — API bağlantısının geçici kesilmesi, sayfa yenilendiğinde işlem kurtarma, 409 sonrası mevcut işlemin takibi, takılma (stall) eşiği, saat farkına dayanıklı geri sayım, taze kilit durumuna göre Connect, 409 sonrası kilit sorgusu, eski localStorage kayıtlarının temizlenmesi, istek zaman aşımı (mobil veri)
 - `parsers.test.ts` — Linux araç çıktısı ayrıştırıcıları (wpa_cli, iw link/info, dnsmasq, hostapd, /proc, systemctl, journalctl, guard transaction)
@@ -154,6 +156,7 @@ Tüm yanıtlar `{ success, data }` veya `{ success: false, error: { code, messag
 | POST | `/api/wifi/scan` | Tarama başlat → operation |
 | POST | `/api/wifi/connect` | Bağlan → operation |
 | POST | `/api/wifi/disconnect` | Bağlantıyı kes → operation |
+| POST | `/api/wifi/recover/acknowledge` | `{ id }` deneme sınırında FAILED kapatılan rollback uyarısını gizle (kayıt korunur) |
 | POST | `/api/wifi/recover` | Doğrulanamamış rollback sonrası bağımsız guard geri almasını şimdi çalıştır |
 | GET | `/api/wifi/saved` | Kayıtlı ağlar |
 | PATCH | `/api/wifi/saved/:id` | `{ autoConnect?, priority? }` |
@@ -189,7 +192,7 @@ Tüm yanıtlar `{ success, data }` veya `{ success: false, error: { code, messag
 npm ci
 npm test
 npm run build
-npm run package        # → release/rascal-device-manager-1.1.3.tar.gz
+npm run package        # → release/rascal-device-manager-1.1.4.tar.gz
 ```
 
 Cihazda derleme yapmak isterseniz `install.sh --build` kullanılabilir (Pi Zero 2 W'da önerilmez).
@@ -197,8 +200,8 @@ Cihazda derleme yapmak isterseniz `install.sh --build` kullanılabilir (Pi Zero 
 ### 2. Kurulum (Raspberry Pi üzerinde)
 
 ```bash
-tar xzf rascal-device-manager-1.1.3.tar.gz
-cd rascal-device-manager-1.1.3
+tar xzf rascal-device-manager-1.1.4.tar.gz
+cd rascal-device-manager-1.1.4
 sudo ./scripts/install.sh               # Linux Mode, sistem değişiklikleri KAPALI
 # sudo ./scripts/install.sh --mock      # cihazda yalnızca arayüzü denemek için
 # sudo ./scripts/install.sh --no-start  # servisi başlatmadan
@@ -215,17 +218,17 @@ sudo cat /var/lib/rascal-device-manager/initial-admin-password.txt
 
 İlk girişte şifre değiştirilmesi zorunludur; ardından dosyayı silin.
 
-### 3. Port 80 ve 192.168.1.1
+### 3. Port 80 ve 192.168.50.1
 
 systemd unit `AmbientCapabilities=CAP_NET_BIND_SERVICE` ile root olmadan port 80'e bağlanır. Varsayılan `rascal.env`:
 
 ```ini
-HOST=192.168.1.1        # yalnızca yerel AP arayüzünde dinle
+HOST=ap                 # AP adresi (/etc/rascal-device-manager/ap-network.conf, varsayılan 192.168.50.1)
 PORT=80
-ALLOWED_CLIENT_CIDRS=192.168.1.0/24
+ALLOWED_CLIENT_CIDRS=ap # AP subnet'i (192.168.50.0/24)
 ```
 
-Alternatifler (sysctl, iptables yönlendirme, reverse proxy) ve ayrıntılar: [deploy/network-integration.md](deploy/network-integration.md#4-port-80-ve-19216811-üzerinden-erişim).
+Alternatifler (sysctl, iptables yönlendirme, reverse proxy) ve ayrıntılar: [deploy/network-integration.md](deploy/network-integration.md#4-port-80-ve-192168501-üzerinden-erişim).
 
 ### 4. Gerçek ağ entegrasyonunu etkinleştirme
 
@@ -239,7 +242,7 @@ sudo systemctl restart rascal-device-manager
 
 ### 5. Güncelleme ve kaldırma
 
-> **1.1.2 kurulu cihazlar:** [deploy/MIGRATION-1.1.3.md](deploy/MIGRATION-1.1.3.md) (sıfırdan kurulum gerekmez; AP script'lerinin değiştirilmesi gerekli; deneysel DFS testi dahil). **1.1.1:** [deploy/MIGRATION-1.1.2.md](deploy/MIGRATION-1.1.2.md). **1.1.0:** [deploy/MIGRATION-1.1.1.md](deploy/MIGRATION-1.1.1.md). **1.0.0:** önce [deploy/MIGRATION-1.1.md](deploy/MIGRATION-1.1.md).
+> **1.1.3 kurulu cihazlar:** [deploy/MIGRATION-1.1.4.md](deploy/MIGRATION-1.1.4.md): sonsuz rollback düzeltmesi ve AP ağının 192.168.50.1/24'e korumalı geçişi (`scripts/migrate-ap-network.sh`). **1.1.2 kurulu cihazlar:** [deploy/MIGRATION-1.1.3.md](deploy/MIGRATION-1.1.3.md) (sıfırdan kurulum gerekmez; AP script'lerinin değiştirilmesi gerekli; deneysel DFS testi dahil). **1.1.1:** [deploy/MIGRATION-1.1.2.md](deploy/MIGRATION-1.1.2.md). **1.1.0:** [deploy/MIGRATION-1.1.1.md](deploy/MIGRATION-1.1.1.md). **1.0.0:** önce [deploy/MIGRATION-1.1.md](deploy/MIGRATION-1.1.md).
 
 ```bash
 sudo ./scripts/update.sh       # yeni paket dizininden; herhangi bir adım veya sağlık kontrolü başarısızsa uygulama + helper + kütüphane + guard + unit'ler + sudoers birlikte geri yüklenir
@@ -257,7 +260,7 @@ sudo systemctl restart rascal-device-manager
 
 ## HTTP ve HTTPS
 
-Varsayılan erişim `http://192.168.1.1`'dir: sertifika gerektirmez ve her cihazda uyarısız çalışır, ancak trafik yalnızca Wi-Fi katmanında (WPA2/WPA3) şifrelenir. HTTPS için reverse proxy (ör. Caddy `tls internal`) + `COOKIE_SECURE=true` + `TRUST_PROXY=true` kullanılabilir. Karşılaştırma ve örnek yapılandırma: [docs/SECURITY.md](docs/SECURITY.md#6-http-ile-yerel-erişim-vs-https-ile-güvenli-erişim).
+Varsayılan erişim `http://192.168.50.1`'dir: sertifika gerektirmez ve her cihazda uyarısız çalışır, ancak trafik yalnızca Wi-Fi katmanında (WPA2/WPA3) şifrelenir. HTTPS için reverse proxy (ör. Caddy `tls internal`) + `COOKIE_SECURE=true` + `TRUST_PROXY=true` kullanılabilir. Karşılaştırma ve örnek yapılandırma: [docs/SECURITY.md](docs/SECURITY.md#6-http-ile-yerel-erişim-vs-https-ile-güvenli-erişim).
 
 ## Çevrimdışı çalışma
 

@@ -15,6 +15,10 @@ export class WifiController {
   disconnect = async (req: Request, res: Response) => accepted(res, await this.wifi.disconnect(actorOf(req)));
   saved = async (_req: Request, res: Response) => ok(res, await this.wifi.listSaved());
   recover = async (req: Request, res: Response) => ok(res, await this.wifi.recoverNow(actorOf(req)));
+  acknowledgeRecoveryFailure = async (req: Request, res: Response) => {
+    await this.wifi.acknowledgeGuardFailure(String((req.body as { id?: unknown } | undefined)?.id ?? ''), actorOf(req));
+    ok(res, { acknowledged: true });
+  };
 
   updateSaved = async (req: Request, res: Response) => {
     const { id } = params<{ id: number }>(req);

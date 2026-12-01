@@ -9,7 +9,7 @@ describe('access point management (mock mode)', () => {
     ctx = await createTestContext();
     const li = await login(ctx);
     const res = await li.agent.get('/api/access-point/config').expect(200);
-    expect(res.body.data).toMatchObject({ ssid: 'Rascal-Device', ipAddress: '192.168.1.1', subnetMask: '255.255.255.0', dhcpStart: '192.168.1.10', dhcpEnd: '192.168.1.200', hasPassword: true });
+    expect(res.body.data).toMatchObject({ ssid: 'Rascal-Device', ipAddress: '192.168.50.1', subnetMask: '255.255.255.0', dhcpStart: '192.168.50.10', dhcpEnd: '192.168.50.200', hasPassword: true });
     expect(JSON.stringify(res.body)).not.toMatch(/passphrase|rascal-setup/);
   });
 
@@ -18,7 +18,7 @@ describe('access point management (mock mode)', () => {
     const li = await login(ctx);
     const outside = await li.agent.patch('/api/access-point/config').set('x-csrf-token', li.csrf).send({ dhcpStart: '10.0.0.10' }).expect(400);
     expect(outside.body.error.details.map((d: { path: string }) => d.path)).toContain('dhcpStart');
-    const inRange = await li.agent.patch('/api/access-point/config').set('x-csrf-token', li.csrf).send({ ipAddress: '192.168.1.50' }).expect(400);
+    const inRange = await li.agent.patch('/api/access-point/config').set('x-csrf-token', li.csrf).send({ ipAddress: '192.168.50.50' }).expect(400);
     expect(inRange.body.error.details[0].path).toBe('ipAddress');
     await li.agent.patch('/api/access-point/config').set('x-csrf-token', li.csrf).send({ password: 'short' }).expect(400);
     await li.agent.patch('/api/access-point/config').set('x-csrf-token', li.csrf).send({ subnetMask: '255.0.255.0' }).expect(400);
@@ -72,7 +72,7 @@ describe('access point management (mock mode)', () => {
   it('applies non-disruptive DHCP changes without confirmation', async () => {
     ctx = await createTestContext();
     const li = await login(ctx);
-    const res = await li.agent.patch('/api/access-point/config').set('x-csrf-token', li.csrf).send({ dhcpEnd: '192.168.1.150' }).expect(202);
+    const res = await li.agent.patch('/api/access-point/config').set('x-csrf-token', li.csrf).send({ dhcpEnd: '192.168.50.150' }).expect(202);
     expect(res.body.data.requiresConfirmation).toBe(false);
     const op = await waitForOperation(li, res.body.data.operationId);
     expect(op.status).toBe('succeeded');

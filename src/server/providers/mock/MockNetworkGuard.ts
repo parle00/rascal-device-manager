@@ -1,5 +1,5 @@
 import type { ApHealthState } from '@shared/types';
-import type { GuardRollbackOptions, GuardRollbackResult, GuardRollbackStep, GuardTransaction, INetworkGuard, PendingGuardTransaction } from '../interfaces';
+import { GUARD_MAX_ROLLBACK_ATTEMPTS, type GuardFailureRecord, type GuardRollbackOptions, type GuardRollbackResult, type GuardRollbackStep, type GuardTransaction, type INetworkGuard, type PendingGuardTransaction } from '../interfaces';
 import type { MockAccessPointProvider } from './MockAccessPointProvider';
 import type { MockEnvironment } from './MockEnvironment';
 import type { MockWifiProvider } from './MockWifiProvider';
@@ -9,6 +9,8 @@ export const GUARD_DRIFT_DEBOUNCE_MS = 60_000;
 export const GUARD_RESTART_MIN_INTERVAL_MS = 120_000;
 export const GUARD_RESTART_BACKOFF_MS = 600_000;
 export const GUARD_MAX_QUICK_RESTARTS = 3;
+/** helper.conf ROLLBACK_RETRY_INTERVAL: minimum gap between unverified rollback attempts. */
+export const GUARD_ROLLBACK_RETRY_INTERVAL_MS = 120_000;
 
 export interface MockGuardState {
   state: ApHealthState;
@@ -61,10 +63,22 @@ export class MockNetworkGuard implements INetworkGuard {
     if (this.env.txn?.id === id) this.env.txn = null;
   }
 
+  async lastFailure(): Promise<GuardFailureRecord | null> {
+    const f = this.env.failedTxn;
+    if (!f || f.acked) return null;
+    const { acked: _a, ...rec } = f;
+    return rec;
+  }
+
+  async acknowledgeFailure(id: string): Promise<void> {
+    const f = this.env.failedTxn;
+    if (f && f.id === id) this.env.failedTxn = { ...f, acked: true };
+  }
+
   async pending(): Promise<PendingGuardTransaction | null> {
     const t = this.env.txn;
     if (!t) return null;
-    const { bootId, deadlineMono, ...rest } = t;
+    const { bootId, deadlineMono, attempts: _at, lastAttemptMono: _la, lastDetail: _ld, ...rest } = t;
     const fromPreviousBoot = bootId !== this.env.clock.bootId();
     const remainingSeconds = fromPreviousBoot ? 0 : Math.max(0, Math.ceil((deadlineMono - this.env.clock.monoNow()) / 1000));
     return { ...rest, remainingSeconds, fromPreviousBoot };
@@ -75,9 +89,10 @@ export class MockNetworkGuard implements INetworkGuard {
     if (this.env.networkLockHeld) return;
     const txn = await this.pending();
     if (txn) {
-      if (txn.fromPreviousBoot || txn.remainingSeconds <= 0) await this.rollbackNow();
-      return; // an open transaction belongs to the panel until its deadline
+      if (!(txn.fromPreviousBoot || txn.remainingSeconds <= 0)) return; // belongs to the panel until its deadline
+      await this.rollbackNow({ reason: 'guard' });
     }
+    // Local-access supervision always runs (also after a failed / abandoned rollback).
     await this.env.withNetworkLock(() => this.superviseLocalAccess());
   }
 
@@ -142,12 +157,50 @@ export class MockNetworkGuard implements INetworkGuard {
     return this.running;
   }
 
+  /** Terminal: close the transaction as FAILED, keep the record, stop rolling back. */
+  private giveUp(txn: NonNullable<MockEnvironment['txn']>, reason: string): void {
+    this.env.failedTxn = {
+      id: txn.id,
+      kind: txn.kind,
+      attempts: txn.attempts ?? 0,
+      failedAt: new Date().toISOString(),
+      fromPreviousBoot: txn.bootId !== this.env.clock.bootId(),
+      reason,
+      acked: false,
+    };
+    this.env.txn = null;
+    this.env.ap.channelOverride = null;
+    this.env.log('rascal-network-guard', 'error', `transaction ${txn.kind} ${txn.id} closed as FAILED after ${txn.attempts ?? 0} rollback attempt(s): ${reason}`);
+    this.env.mark('guard:give-up');
+  }
+
+  /**
+   * Mirrors rascal_rollback (1.1.4): at most GUARD_MAX_ROLLBACK_ATTEMPTS unverified attempts
+   * (spaced out), then terminal. After a reboot the interrupted connection no longer exists (it is
+   * not disconnected again) and a healthy AP is not restarted — neither after a reboot nor on a
+   * retry. A Wi-Fi manager that is not installed is never restarted.
+   */
   private async doRollback(options: GuardRollbackOptions): Promise<GuardRollbackResult> {
     const txn = this.env.txn;
     if (!txn) return { ok: true, detail: 'No pending transaction', steps: [] };
-    this.env.log('rascal-network-guard', 'warn', `Rolling back ${txn.kind} transaction ${txn.id}`);
+    const attempts = txn.attempts ?? 0;
+    if (attempts >= GUARD_MAX_ROLLBACK_ATTEMPTS) {
+      this.giveUp(txn, `rollback not verified after ${attempts} attempt(s)${txn.lastDetail ? `: ${txn.lastDetail}` : ''}`);
+      return { ok: false, detail: `gave up after ${attempts} attempt(s); record kept`, steps: [] };
+    }
+    const now = this.env.clock.monoNow();
+    const previousBoot = txn.bootId !== this.env.clock.bootId();
+    const spacing = GUARD_ROLLBACK_RETRY_INTERVAL_MS / this.env.speed;
+    if (!previousBoot && txn.lastAttemptMono != null && now - txn.lastAttemptMono < spacing && options.reason !== 'manual') {
+      return { ok: false, detail: 'previous attempt too recent; the guard retries automatically', steps: [] };
+    }
+    this.env.log('rascal-network-guard', 'warn', `Rolling back ${txn.kind} transaction ${txn.id} (attempt ${attempts + 1}/${GUARD_MAX_ROLLBACK_ATTEMPTS})`);
     this.env.mark('guard:rollback');
     const steps: GuardRollbackStep[] = [];
+    const push = (id: string, status: GuardRollbackStep['status'], detail: string | null) => {
+      steps.push({ id, status, durationMs: 0, detail });
+      options.onProgress?.([...steps]);
+    };
     const step = async (id: string, fn: () => Promise<string | null | void>): Promise<boolean> => {
       const t0 = this.env.clock.monoNow();
       steps.push({ id, status: 'running', durationMs: null, detail: null });
@@ -164,10 +217,18 @@ export class MockNetworkGuard implements INetworkGuard {
         options.onProgress?.([...steps]);
       }
     };
+    const healthBefore = await this.ap.getHealth();
+    const mgr = this.env.wifiManager;
     let ok = true;
-    if (txn.kind === 'wifi.connect') ok = (await step('wifi_disconnect', () => this.wifi.abort())) && ok;
+    if (txn.kind === 'wifi.connect') {
+      if (previousBoot) push('wifi_disconnect', 'skipped', 'transaction from an earlier boot: the interrupted connection no longer exists');
+      else if (mgr === 'none') push('wifi_disconnect', 'skipped', 'no wpa_supplicant control interface for wlan0');
+      else ok = (await step('wifi_disconnect', () => this.wifi.abort())) && ok;
+    }
     if (txn.kind === 'ap.config' && txn.apBackupId) {
       ok = (await step('ap_restore', () => this.ap.restore({ id: txn.apBackupId!, createdAt: '' }))) && ok;
+    } else if (healthBefore.healthy && (previousBoot || attempts > 0)) {
+      push('ap_channel', 'skipped', `access point healthy on channel ${healthBefore.radioChannel ?? '?'}; not interrupted`);
     } else if (txn.previousChannel && txn.previousBand) {
       // A previous channel that is no longer allowed (quarantine, regulatory) → the safe channel.
       const allowed = this.env.apChannelAllowed(txn.previousChannel, txn.previousBand);
@@ -178,7 +239,11 @@ export class MockNetworkGuard implements INetworkGuard {
           return allowed.ok ? `channel ${target.channel}` : `previous channel ${txn.previousChannel} not allowed (${allowed.reason}); safe channel ${target.channel}`;
         })) && ok;
     }
-    if (txn.kind === 'wifi.connect') ok = (await step('wifi_restore', () => this.wifi.restoreFromBackup(txn.wifiBackupId, txn.previousSsid))) && ok;
+    if (txn.kind === 'wifi.connect') {
+      if (mgr === 'none') push('wifi_restore', 'skipped', 'no Wi-Fi manager found for wlan0 (configured service not installed); nothing restarted');
+      else if (mgr === 'networkmanager') push('wifi_restore', 'skipped', 'NetworkManager manages wlan0; it reconnects on its own');
+      else ok = (await step('wifi_restore', () => this.wifi.restoreFromBackup(txn.wifiBackupId, txn.previousSsid))) && ok;
+    }
     const local = await step('local_access', async () => {
       await this.ap.ensureUp();
       const health = await this.ap.getHealth();
@@ -192,8 +257,14 @@ export class MockNetworkGuard implements INetworkGuard {
       this.env.log('rascal-network-guard', 'info', 'Rollback completed and verified');
       return { ok: true, detail: 'Guard rollback completed and verified', steps };
     }
-    const failed = steps.filter((s) => s.status !== 'ok').map((s) => `${s.id}: ${s.detail}`).join('; ');
-    this.env.log('rascal-network-guard', 'error', `Rollback failed: ${failed}`);
+    const failed = steps.filter((s) => s.status === 'failed').map((s) => `${s.id}: ${s.detail}`).join('; ');
+    const next = { ...txn, attempts: attempts + 1, lastAttemptMono: this.env.clock.monoNow(), lastDetail: failed };
+    if (next.attempts >= GUARD_MAX_ROLLBACK_ATTEMPTS) {
+      this.giveUp(next, `rollback not verified after ${next.attempts} attempt(s): ${failed}`);
+      return { ok: false, detail: `${failed}; gave up after ${next.attempts} attempt(s) — record kept, local access protected`, steps };
+    }
+    this.env.txn = next;
+    this.env.log('rascal-network-guard', 'error', `Rollback failed (attempt ${next.attempts}/${GUARD_MAX_ROLLBACK_ATTEMPTS}): ${failed}`);
     return { ok: false, detail: failed, steps };
   }
 }

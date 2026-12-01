@@ -3,7 +3,8 @@
 [Unit]
 Description=Rascal Device Manager (local device management panel)
 Documentation=file:///opt/rascal-device-manager/README.md
-# The panel binds to the AP address (192.168.1.1); start after the AP is configured.
+# The panel binds to the AP address (HOST=ap → /etc/rascal-device-manager/ap-network.conf,
+# default 192.168.50.1); start after the AP is configured.
 After=network.target systemd-networkd.service rascal-ap.service rascal-dhcp.service
 Wants=rascal-ap.service rascal-dhcp.service
 

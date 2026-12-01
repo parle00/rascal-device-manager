@@ -46,6 +46,7 @@ export async function createProviders(config: AppConfig, settings: SettingsRepos
     allowDfs: config.network.dfsExperimental,
     countryUpdateMs: config.network.apCountryUpdateMs,
     dfsMaxCacSeconds: config.network.dfsMaxCacSeconds,
+    apNetwork: { address: config.network.apAddress, prefixLength: config.network.apPrefixLength, dhcpStart: config.network.apDhcpStart, dhcpEnd: config.network.apDhcpEnd },
   });
   logger.info('DEVICE_MODE=mock — all device operations are simulated');
   const wifi = new MockWifiProvider(env, config.network.wifiInterface);

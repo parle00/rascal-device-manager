@@ -4,8 +4,8 @@ import type { ICommandRunner } from '../../utils/commandRunner';
 import { Coalescer } from '../../utils/coalesce';
 import { Errors } from '../../utils/errors';
 import type { Logger } from '../../utils/logger';
-import type { GuardRollbackOptions, GuardRollbackResult, GuardRollbackStep, GuardTransaction, INetworkGuard, PendingGuardTransaction } from '../interfaces';
-import { parseGuardTxn, parseRollbackStatus } from './parsers';
+import type { GuardFailureRecord, GuardRollbackOptions, GuardRollbackResult, GuardRollbackStep, GuardTransaction, INetworkGuard, PendingGuardTransaction } from '../interfaces';
+import { parseGuardFailure, parseGuardTxn, parseRollbackStatus } from './parsers';
 
 /** Progress of the guard's rollback (root writes, world-readable, no secrets). */
 export const ROLLBACK_STATUS_FILE = '/run/rascal-helper/rollback.status';
@@ -53,14 +53,27 @@ export class LinuxNetworkGuard implements INetworkGuard {
     this.reads.invalidate();
   }
 
-  async pending(): Promise<PendingGuardTransaction | null> {
-    // Read the status file directly (no sudo/PAM per poll). If it does not exist yet (e.g. right
-    // after boot, /run is tmpfs) ask the helper once — it recreates the file.
-    const out = await this.reads.run('txn', 1000, async () => {
+  /** Status file read directly (no sudo/PAM per poll); the helper recreates it if missing. */
+  private statusText(): Promise<string> {
+    return this.reads.run('txn', 1000, async () => {
       const file = await fs.readFile(TXN_STATUS_FILE, 'utf8').catch(() => null);
       if (file !== null) return file;
       return (await this.runner.helper('txn-status', [], { check: false })).stdout;
     });
+  }
+
+  async lastFailure(): Promise<GuardFailureRecord | null> {
+    return parseGuardFailure(await this.statusText());
+  }
+
+  async acknowledgeFailure(id: string): Promise<void> {
+    if (!UUID.test(id)) throw Errors.badRequest('Invalid id');
+    await this.runner.helper('txn-failure-ack', [id], { timeoutMs: 15_000 });
+    this.reads.invalidate();
+  }
+
+  async pending(): Promise<PendingGuardTransaction | null> {
+    const out = await this.statusText();
     const rec = parseGuardTxn(out);
     if (!rec || (rec.kind !== 'wifi.connect' && rec.kind !== 'ap.config')) return null;
     return {

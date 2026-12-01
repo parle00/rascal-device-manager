@@ -5,7 +5,7 @@ import { cn } from '@/lib/cn';
 import { CONNECT_STAGE, ROLLBACK_STAGES } from '@/lib/labels';
 import { Alert } from '@/components/ui';
 
-const FAILURE_STAGES = ['incorrect_password', 'network_unavailable', 'connection_failed', 'channel_alignment_failed', 'timeout'];
+const FAILURE_STAGES = ['incorrect_password', 'network_unavailable', 'connection_failed', 'channel_alignment_failed', 'subnet_conflict', 'timeout'];
 const JOIN_STEPS = ['connecting', 'authenticating', 'obtaining_ip', 'verifying_connection', 'verifying_internet', 'committing'];
 
 export type StepState = 'done' | 'active' | 'pending' | 'failed' | 'timeout' | 'skipped' | 'recovered' | 'unknown';

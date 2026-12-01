@@ -33,6 +33,8 @@ function GuardBanner({ status, receivedAt }: { status: WifiStatusDto; receivedAt
     },
     onError: (e) => toast.error('Recovery could not be started', errorMessage(e)),
   });
+  const failure = status.networkGuard.lastFailure;
+  if (!status.networkGuard.pending && failure) return <GuardFailureNotice failure={failure} />;
   if (!status.networkGuard.pending) return null;
   const left = secondsLeft(status.networkGuard.remainingSeconds, receivedAt, now);
   if (status.activeOperationId) {
@@ -53,6 +55,36 @@ function GuardBanner({ status, receivedAt }: { status: WifiStatusDto; receivedAt
       }
     >
       The network guard will restore the previous configuration {left > 0 ? `in about ${Math.ceil(left / 60)} min` : 'shortly'}. The local panel remains available. New connections are blocked until then.
+    </Alert>
+  );
+}
+
+/**
+ * A rollback that could not be verified within the attempt limit was closed as failed (terminal).
+ * The guard no longer intervenes because of it; local access stays protected. The record is kept
+ * on the device (/var/lib/rascal-helper/transaction.failed) — "Dismiss" only hides this notice.
+ */
+function GuardFailureNotice({ failure }: { failure: NonNullable<WifiStatusDto['networkGuard']['lastFailure']> }) {
+  const qc = useQc();
+  const toast = useToast();
+  const ack = useMutation({
+    mutationFn: () => api.post<{ acknowledged: boolean }>('/wifi/recover/acknowledge', { id: failure.id }),
+    onSuccess: () => void qc.invalidateQueries({ queryKey: ['wifi'] }),
+    onError: (e) => toast.error('Could not dismiss the notice', errorMessage(e)),
+  });
+  return (
+    <Alert
+      tone="warning"
+      title={`An earlier rollback was stopped after ${failure.attempts} attempt${failure.attempts === 1 ? '' : 's'}`}
+      action={
+        <Button size="sm" variant="ghost" loading={ack.isPending} onClick={() => ack.mutate()}>
+          Dismiss
+        </Button>
+      }
+    >
+      {failure.fromPreviousBoot ? 'The change was interrupted by a reboot. ' : ''}
+      The previous Wi-Fi configuration could not be restored and verified ({failure.reason || 'unknown reason'}). To avoid an endless restore loop the network guard
+      stopped retrying; it keeps protecting local access. Check the Wi-Fi connection and reconnect if needed. The record is kept on the device for diagnostics.
     </Alert>
   );
 }
@@ -333,6 +365,11 @@ export function WifiPage() {
 
       <div className="space-y-4">
         {status.data && <GuardBanner status={status.data} receivedAt={status.dataUpdatedAt} />}
+        {status.data?.subnetConflict && (
+          <Alert tone="danger" title="The Wi-Fi network conflicts with the device's own network">
+            {status.data.subnetConflict} The local panel and the uplink cannot both work reliably. Change the router's LAN subnet or move the device's access point network.
+          </Alert>
+        )}
         {status.data ? <CurrentConnection status={status.data} /> : status.isLoading ? <Card className="p-5"><SkeletonRows rows={1} /></Card> : null}
 
         <Card>

@@ -151,6 +151,11 @@ export interface InternetStatusDto {
 export type WifiLinkState = 'disconnected' | 'connecting' | 'connected';
 
 export interface WifiStatusDto {
+  /**
+   * Set when the station's network overlaps the device's own access point network (e.g. both
+   * 192.168.50.0/24): local access and routing break. Human-readable explanation.
+   */
+  subnetConflict?: string | null;
   interface: string;
   macAddress: string | null;
   state: WifiLinkState;
@@ -197,6 +202,20 @@ export interface NetworkGuardStatusDto {
    * Clients must use this (not deadlineAt): the device has no RTC and its wall clock can be off.
    */
   remainingSeconds: number | null;
+  /**
+   * A transaction whose rollback could not be verified within the attempt limit (default 3) and
+   * was closed as failed (terminal). The record is kept on the device; shown until acknowledged.
+   */
+  lastFailure?: NetworkGuardFailureDto | null;
+}
+
+export interface NetworkGuardFailureDto {
+  id: string;
+  kind: string;
+  attempts: number;
+  failedAt: string | null;
+  fromPreviousBoot: boolean;
+  reason: string;
 }
 
 export interface WifiConnectRequest {
@@ -219,6 +238,7 @@ export type WifiConnectOutcome =
   | 'network_unavailable'
   | 'connection_failed'
   | 'channel_alignment_failed'
+  | 'subnet_conflict'
   | 'timeout';
 
 export interface WifiConnectResultDto {
@@ -318,6 +338,7 @@ export type WifiConnectStage =
   | 'network_unavailable'
   | 'connection_failed'
   | 'channel_alignment_failed'
+  | 'subnet_conflict'
   | 'timeout'
   | 'rolling_back'
   | 'restoring_ap'

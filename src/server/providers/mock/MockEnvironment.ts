@@ -1,5 +1,5 @@
 import type { AccessPointState, ApBand, LogEntryDto, LogLevel, WifiBand, WifiSecurity } from '@shared/types';
-import { channelToFrequency } from '@shared/network';
+import { DEFAULT_AP_NETWORK, LEGACY_AP_NETWORK, channelToFrequency, intToIp, ipInCidr, ipToInt, prefixToMask, cidrOf } from '@shared/network';
 import type { ApConfig } from '../../models';
 import type { SettingsRepository } from '../../repositories/SettingsRepository';
 import { sleep } from '../../utils/async';
@@ -88,7 +88,7 @@ export const MOCK_NETWORKS: MockNetworkDef[] = [
   { ssid: 'Rascal-Home', bssid: 'a4:2b:b0:11:22:01', channel: 6, band: '2.4GHz', baseSignal: -47, security: 'wpa2-psk', password: 'rascal1234', behavior: 'normal', subnet: '192.168.0' },
   { ssid: 'Rascal-Office-5G', bssid: 'f0:9f:c2:33:44:02', channel: 36, band: '5GHz', baseSignal: -61, security: 'wpa2-wpa3', password: 'office2024!', behavior: 'normal', subnet: '10.20.30' },
   { ssid: 'CoffeeCorner_Guest', bssid: '00:1d:7e:55:66:03', channel: 11, band: '2.4GHz', baseSignal: -69, security: 'open', behavior: 'no_internet', subnet: '172.16.4' },
-  { ssid: 'Lab-IoT', bssid: 'b8:27:eb:77:88:04', channel: 1, band: '2.4GHz', baseSignal: -58, security: 'wpa3-sae', password: 'iot-lab-2024', behavior: 'normal', subnet: '192.168.50' },
+  { ssid: 'Lab-IoT', bssid: 'b8:27:eb:77:88:04', channel: 1, band: '2.4GHz', baseSignal: -58, security: 'wpa3-sae', password: 'iot-lab-2024', behavior: 'normal', subnet: '192.168.60' },
   { ssid: 'Neighbor-Network', bssid: '9c:3d:cf:99:aa:05', channel: 1, band: '2.4GHz', baseSignal: -78, security: 'wpa2-psk', password: 'n31ghb0r-s3cret', behavior: 'normal', subnet: '192.168.1' },
   { ssid: 'TP-Link_8A3F', bssid: '50:c7:bf:8a:3f:06', channel: 6, band: '2.4GHz', baseSignal: -82, security: 'wpa-wpa2-psk', password: 'tplink8a3f', behavior: 'dhcp_failure', subnet: '192.168.0' },
   { ssid: 'Workshop-Printer', bssid: 'ec:b1:d7:12:34:07', channel: 6, band: '2.4GHz', baseSignal: -66, security: 'open', behavior: 'no_internet', subnet: '192.168.223' },
@@ -102,23 +102,38 @@ export const MOCK_NETWORKS: MockNetworkDef[] = [
   { ssid: 'TURKSAT-KABLONET-2.4G-hRQy', bssid: 'c8:3a:35:4f:21:a6', channel: 6, band: '2.4GHz', baseSignal: -58, security: 'wpa2-psk', password: 'kablonet-24', behavior: 'normal', subnet: '192.168.0', internetDelayMs: 7000, countryIe: true },
   // Real-device case from 1.1.0: authentication took 43 s, then DHCP needed time too.
   { ssid: 'Slow-Auth-AP', bssid: '0e:aa:bb:cc:dd:0d', channel: 13, band: '2.4GHz', baseSignal: -73, security: 'wpa2-psk', password: 'slow-auth-1', behavior: 'normal', subnet: '192.168.88', authDelayMs: 43_000, dhcpDelayMs: 20_000 },
+  // Uplink whose LAN uses the same subnet as the device's access point (192.168.50.0/24).
+  { ssid: 'Legacy-Router-50', bssid: '64:66:b3:50:50:0e', channel: 1, band: '2.4GHz', baseSignal: -67, security: 'wpa2-psk', password: 'legacy-50-pass', behavior: 'normal', subnet: '192.168.50' },
   { ssid: 'Rascal-Hidden', hidden: true, bssid: '02:11:32:aa:bb:0b', channel: 3, band: '2.4GHz', baseSignal: -63, security: 'wpa2-psk', password: 'hidden-pass', behavior: 'normal', subnet: '192.168.77' },
 ];
 
 export const MOCK_GLOBAL_WRONG_PASSWORD = 'wrongpassword';
 
-const DEFAULT_AP_CONFIG: ApConfig = {
+/** Central AP network of the simulation (config.network: AP_ADDRESS / AP_DHCP_* or defaults). */
+export interface MockApNetwork {
+  address: string;
+  prefixLength: number;
+  dhcpStart: string;
+  dhcpEnd: string;
+}
+
+const defaultApConfig = (net: MockApNetwork): ApConfig => ({
   ssid: 'Rascal-Device',
   security: 'wpa2-psk',
   passphrase: 'rascal-setup-2024',
-  ipAddress: '192.168.1.1',
-  subnetMask: '255.255.255.0',
-  dhcpStart: '192.168.1.10',
-  dhcpEnd: '192.168.1.200',
+  ipAddress: net.address,
+  subnetMask: prefixToMask(net.prefixLength),
+  dhcpStart: net.dhcpStart,
+  dhcpEnd: net.dhcpEnd,
   channel: 6,
   band: '2.4GHz',
   countryCode: 'TR',
-};
+});
+
+/** Addressing of an AP configuration (what a backup must not silently bring back). */
+export function apAddressing(c: Pick<ApConfig, 'ipAddress' | 'subnetMask' | 'dhcpStart' | 'dhcpEnd'>) {
+  return { ipAddress: c.ipAddress, subnetMask: c.subnetMask, dhcpStart: c.dhcpStart, dhcpEnd: c.dhcpEnd };
+}
 
 export interface MockClientDef {
   macAddress: string;
@@ -203,6 +218,8 @@ export interface MockEnvOptions {
   allowDfs?: boolean;
   /** helper.conf COUNTRY_UPDATE_TIMEOUT (ms, unscaled). */
   countryUpdateMs?: number;
+  /** Central AP network (ap-network.conf). */
+  apNetwork?: MockApNetwork;
   dfsMaxCacSeconds?: number;
 }
 
@@ -228,6 +245,21 @@ const MAX_START_ATTEMPTS = 3;
 export interface MockStoredTxn extends Omit<GuardTransaction, 'timeoutSeconds'> {
   bootId: string;
   deadlineMono: number;
+  /** Unverified rollback attempts so far (mirrors ATTEMPTS in the transaction file). */
+  attempts?: number;
+  lastAttemptMono?: number | null;
+  lastDetail?: string | null;
+}
+
+/** Mirrors /var/lib/rascal-helper/transaction.failed (terminal rollback failure, record kept). */
+export interface MockFailedTxn {
+  id: string;
+  kind: string;
+  attempts: number;
+  failedAt: string;
+  fromPreviousBoot: boolean;
+  reason: string;
+  acked: boolean;
 }
 
 export class MockEnvironment {
@@ -277,9 +309,18 @@ export class MockEnvironment {
       allowDfs: o.allowDfs ?? false,
       countryUpdateMs: o.countryUpdateMs ?? 20_000,
       dfsMaxCacSeconds: o.dfsMaxCacSeconds ?? 120,
+      apNetwork: o.apNetwork ?? { ...DEFAULT_AP_NETWORK },
     };
     this.radio = buildMockRadio(this.options.radioProfile);
-    const config = settings.get<ApConfig>('mock.ap.config') ?? DEFAULT_AP_CONFIG;
+    const net = this.options.apNetwork;
+    const stored = settings.get<ApConfig>('mock.ap.config');
+    let config = stored ?? defaultApConfig(net);
+    // 1.1.4 migration of a stored pre-1.1.4 default (192.168.1.1): adopt the central network.
+    // Wi-Fi entries, users and the rest of the AP settings are kept.
+    if (stored && stored.ipAddress === LEGACY_AP_NETWORK.address && net.address !== LEGACY_AP_NETWORK.address) {
+      config = { ...stored, ...apAddressing(defaultApConfig(net)) };
+      settings.set('mock.ap.config', config);
+    }
     this.ap = {
       config,
       state: 'active',
@@ -358,6 +399,21 @@ export class MockEnvironment {
     if (value) this.settings.set('mock.guard.txn', value);
     else this.settings.delete('mock.guard.txn');
   }
+
+  get failedTxn(): MockFailedTxn | null {
+    return this.settings.get<MockFailedTxn>('mock.guard.failed');
+  }
+
+  set failedTxn(value: MockFailedTxn | null) {
+    if (value) this.settings.set('mock.guard.failed', value);
+    else this.settings.delete('mock.guard.failed');
+  }
+
+  /**
+   * Which mechanism manages wlan0 (mirrors rascal_wifi_manager). "none" simulates a system where
+   * the configured WIFI_SERVICE (netplan-wpa-wlan0) is not installed and nothing else manages it.
+   */
+  wifiManager: 'service' | 'networkmanager' | 'wpa-ctrl' | 'none' = 'service';
 
   // --- regulatory domain (iw reg get) ----------------------------------------------------------
 
@@ -656,6 +712,22 @@ export class MockEnvironment {
     return this.logs.slice();
   }
 
+  /** Host address n inside the AP subnet (for simulated leases/logs). */
+  apHost(n: number): string {
+    const net = ipToInt(this.ap.config.ipAddress) & ipToInt(this.ap.config.subnetMask);
+    return intToIp((net + n) >>> 0);
+  }
+
+  /** The central AP subnet (ap-network.conf) as CIDR. */
+  get apCidr(): string {
+    return cidrOf(this.options.apNetwork.address, this.options.apNetwork.prefixLength);
+  }
+
+  /** Is this configuration's addressing part of the central AP network? */
+  addressingIsCurrent(c: Pick<ApConfig, 'ipAddress'>): boolean {
+    return ipInCidr(c.ipAddress, this.apCidr);
+  }
+
   private seedLogs(): void {
     const at = (offsetSec: number) => new Date(this.bootedAt + offsetSec * 1000).toISOString();
     const seed: [number, string, LogLevel, string][] = [
@@ -666,16 +738,16 @@ export class MockEnvironment {
       [14, 'hostapd', 'info', 'ap0: interface state UNINITIALIZED->ENABLED'],
       [14, 'hostapd', 'info', 'ap0: AP-ENABLED'],
       [15, 'dnsmasq', 'info', 'started, version 2.90 cachesize 150'],
-      [15, 'dnsmasq-dhcp', 'info', 'DHCP, IP range 192.168.1.10 -- 192.168.1.200, lease time 12h'],
+      [15, 'dnsmasq-dhcp', 'info', `DHCP, IP range ${this.ap.config.dhcpStart} -- ${this.ap.config.dhcpEnd}, lease time 12h`],
       [16, 'wpa_supplicant', 'info', 'Successfully initialized wpa_supplicant'],
-      [18, 'rascal-device-manager', 'info', 'Rascal Device Manager listening on 192.168.1.1:80'],
+      [18, 'rascal-device-manager', 'info', `Rascal Device Manager listening on ${this.ap.config.ipAddress}:80`],
       [60, 'hostapd', 'info', 'ap0: STA 3c:22:fb:4e:10:aa IEEE 802.11: associated'],
-      [61, 'dnsmasq-dhcp', 'info', 'DHCPACK(ap0) 192.168.1.23 3c:22:fb:4e:10:aa iPhone'],
+      [61, 'dnsmasq-dhcp', 'info', `DHCPACK(ap0) ${this.apHost(23)} 3c:22:fb:4e:10:aa iPhone`],
       [330, 'hostapd', 'info', 'ap0: STA a8:5e:45:91:0c:3d IEEE 802.11: associated'],
-      [331, 'dnsmasq-dhcp', 'info', 'DHCPACK(ap0) 192.168.1.57 a8:5e:45:91:0c:3d DESKTOP-7Q2LM9K'],
+      [331, 'dnsmasq-dhcp', 'info', `DHCPACK(ap0) ${this.apHost(57)} a8:5e:45:91:0c:3d DESKTOP-7Q2LM9K`],
       [1500, 'kernel', 'warn', 'brcmfmac: brcmf_cfg80211_escan: Connecting: status (3)'],
       [1230, 'hostapd', 'info', 'ap0: STA da:a1:19:6f:2e:81 IEEE 802.11: associated'],
-      [1231, 'dnsmasq-dhcp', 'warn', 'DHCPACK(ap0) 192.168.1.112 da:a1:19:6f:2e:81 (no hostname)'],
+      [1231, 'dnsmasq-dhcp', 'warn', `DHCPACK(ap0) ${this.apHost(112)} da:a1:19:6f:2e:81 (no hostname)`],
     ];
     for (const [offset, source, level, message] of seed.sort((a, b) => a[0] - b[0])) {
       this.logs.push({ id: `mock-${++this.logSeq}`, timestamp: at(offset), level, source, message });

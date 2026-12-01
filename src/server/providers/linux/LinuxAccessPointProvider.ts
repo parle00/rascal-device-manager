@@ -200,7 +200,6 @@ export class LinuxAccessPointProvider implements IAccessPointProvider {
   async getConfig(): Promise<ApConfig> {
     const hostapd = parseConfigFile(await fs.readFile(this.config.linux.hostapdConfig, 'utf8').catch(() => ''));
     const dnsmasq = parseConfigFile(await fs.readFile(this.config.linux.dnsmasqConfig, 'utf8').catch(() => ''));
-    const addr = parseIpAddrJson((await this.runner.run('/usr/bin/ip', ['-j', 'addr', 'show', 'dev', this.interfaceName], { check: false })).stdout);
     const range = parseDhcpRange(dnsmasq['dhcp-range']);
     const channel = Number(hostapd.channel ?? 6);
     const band: ApBand = hostapd.hw_mode === 'a' ? '5GHz' : '2.4GHz';
@@ -209,10 +208,11 @@ export class LinuxAccessPointProvider implements IAccessPointProvider {
       security: securityFromHostapd(hostapd),
       // The passphrase is never read back into the app; backups are made by the helper.
       passphrase: null,
-      ipAddress: addr.ipv4 ?? this.config.network.apAddress,
-      subnetMask: range?.mask ?? prefixToMask(addr.prefixLength ?? this.config.network.apPrefixLength),
-      dhcpStart: range?.start ?? '192.168.1.10',
-      dhcpEnd: range?.end ?? '192.168.1.200',
+      // The central AP network is authoritative (ap-network.conf); ap0 may briefly carry an old address.
+      ipAddress: this.config.network.apAddress,
+      subnetMask: range?.mask ?? prefixToMask(this.config.network.apPrefixLength),
+      dhcpStart: range?.start ?? this.config.network.apDhcpStart,
+      dhcpEnd: range?.end ?? this.config.network.apDhcpEnd,
       channel,
       band,
       countryCode: hostapd.country_code ?? '00',
@@ -273,7 +273,9 @@ export class LinuxAccessPointProvider implements IAccessPointProvider {
     // AP-ENABLED (stuck in COUNTRY_UPDATE). Without a readable hostapd state there is no proof.
     const broadcasting = hostapdUsable && kv.state === 'ENABLED';
     const countryUpdate = hostapdUsable && kv.state === 'COUNTRY_UPDATE';
-    const ipAssigned = ip.ipv4 === n.apAddress && ip.prefixLength === n.apPrefixLength;
+    // The configured (central) address must be present; an extra old address during an AP network
+    // migration does not matter.
+    const ipAssigned = (ip.ipv4All ?? []).some((a) => a.address === n.apAddress && a.prefixLength === n.apPrefixLength);
     const dhcpActive = dhcp.stdout.trim() === 'active';
     const hostapdChannel = kv.channel ? Number(kv.channel) : null;
     const configChannelRaw = parseConfigFile(conf).channel;

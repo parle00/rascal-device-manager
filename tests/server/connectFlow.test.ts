@@ -131,10 +131,10 @@ describe('Wi-Fi connection flow (single radio, AP + STA)', () => {
   });
 
   it('aborts with channel_alignment_failed when the AP is unhealthy on the new channel, and restores it', async () => {
-    env.faults.apIpMissingOnce = true; // ap0 comes up without 192.168.1.1 after the channel move
+    env.faults.apIpMissingOnce = true; // ap0 comes up without its address (192.168.50.1) after the channel move
     const op = await connectAndWait(li, { ssid: 'Lab-IoT', password: 'iot-lab-2024' });
     expect(op.stage).toBe('channel_alignment_failed');
-    expect(op.message).toMatch(/192\.168\.1\.1/);
+    expect(op.message).toMatch(/192\.168\.50\.1/);
     expect(op.history.map((h) => h.stage)).not.toContain('connecting'); // never joined the target
     expect(op.result).toMatchObject({ rollbackVerified: true, localAccessVerified: true });
     const { wifi, ap } = await state(li);
@@ -161,7 +161,8 @@ describe('Wi-Fi connection flow (single radio, AP + STA)', () => {
 
     // Next guard timer tick after the deadline (fault has cleared by now).
     const guard = ctx.container.providers.guard as MockNetworkGuard;
-    env.txn = { ...env.txn!, deadlineMono: env.clock.monoNow() - 1000 };
+    // (time passes: deadline and the retry interval since the failed attempt)
+    env.txn = { ...env.txn!, deadlineMono: env.clock.monoNow() - 1000, lastAttemptMono: env.clock.monoNow() - 600_000 };
     await guard.check();
     s = await state(li);
     expect(env.txn).toBeNull();
@@ -217,7 +218,7 @@ describe('Wi-Fi connection flow (single radio, AP + STA)', () => {
   it('refuses concurrent network changes while a transaction is running', async () => {
     const first = await li.agent.post('/api/wifi/connect').set('x-csrf-token', li.csrf).send({ ssid: 'Lab-IoT', password: 'iot-lab-2024' }).expect(202);
     await li.agent.post('/api/wifi/disconnect').set('x-csrf-token', li.csrf).expect(409);
-    await li.agent.patch('/api/access-point/config').set('x-csrf-token', li.csrf).send({ dhcpEnd: '192.168.1.150' }).expect(409);
+    await li.agent.patch('/api/access-point/config').set('x-csrf-token', li.csrf).send({ dhcpEnd: '192.168.50.150' }).expect(409);
     const { waitForOperation } = await import('./helpers');
     expect((await waitForOperation(li, first.body.data.operationId)).status).toBe('succeeded');
   });

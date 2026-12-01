@@ -365,7 +365,7 @@ describe('LinuxAccessPointProvider health', () => {
     '/usr/bin/systemctl is-active rascal-dhcp.service': ok('active'),
     'ap-status': ok('state=ENABLED\nchannel=6\nfreq=2437\nnum_sta[0]=2'),
     '/usr/sbin/iw dev ap0 info': ok('Interface ap0\n\ttype AP\n\tchannel 1 (2412 MHz), width: 20 MHz'),
-    '/usr/bin/ip -j addr show dev ap0': ok(JSON.stringify([{ address: 'dc:a6:32:00:00:02', addr_info: [{ family: 'inet', local: '192.168.1.1', prefixlen: 24 }] }])),
+    '/usr/bin/ip -j addr show dev ap0': ok(JSON.stringify([{ address: 'dc:a6:32:00:00:02', addr_info: [{ family: 'inet', local: '192.168.50.1', prefixlen: 24 }] }])),
   };
 
   it('uses the physical channel from iw when hostapd reports a different one', async () => {
@@ -384,7 +384,7 @@ describe('LinuxAccessPointProvider health', () => {
     const h = await ap.getHealth();
     expect(h.serviceActive).toBe(true);
     expect(h.healthy).toBe(false);
-    expect(h.issues.join(' ')).toMatch(/192\.168\.1\.1\/24/);
+    expect(h.issues.join(' ')).toMatch(/192\.168\.50\.1\/24/);
     expect(h.issues.join(' ')).toMatch(/rascal-dhcp\.service is failed/);
     expect((await ap.getStatus()).state).toBe('degraded');
   });
@@ -420,7 +420,7 @@ describe('1.1.2 read path: direct status reads, coalescing, DFS-aware health', (
       '/usr/bin/systemctl is-active rascal-ap.service': ok('active'),
       '/usr/bin/systemctl is-active rascal-dhcp.service': ok('active'),
       '/usr/sbin/iw dev ap0 info': ok('Interface ap0\n\ttype AP\n\tchannel 6 (2437 MHz)'),
-      '/usr/bin/ip -j addr show dev ap0': ok(JSON.stringify([{ addr_info: [{ family: 'inet', local: '192.168.1.1', prefixlen: 24 }] }])),
+      '/usr/bin/ip -j addr show dev ap0': ok(JSON.stringify([{ addr_info: [{ family: 'inet', local: '192.168.50.1', prefixlen: 24 }] }])),
     };
     const runner: ICommandRunner = {
       run: (bin, args) => {
@@ -444,7 +444,7 @@ describe('1.1.2 read path: direct status reads, coalescing, DFS-aware health', (
         if (bin === '/usr/sbin/hostapd_cli') return Promise.resolve(ok('state=DFS\nchannel=100\nfreq=5500'));
         if (key.includes('is-active')) return Promise.resolve(ok('active'));
         if (key === '/usr/sbin/iw dev ap0 info') return Promise.resolve(ok('Interface ap0\n\ttype AP\n\tchannel 100 (5500 MHz)')); // iw alone would look "up"
-        if (key === '/usr/bin/ip -j addr show dev ap0') return Promise.resolve(ok(JSON.stringify([{ addr_info: [{ family: 'inet', local: '192.168.1.1', prefixlen: 24 }] }])));
+        if (key === '/usr/bin/ip -j addr show dev ap0') return Promise.resolve(ok(JSON.stringify([{ addr_info: [{ family: 'inet', local: '192.168.50.1', prefixlen: 24 }] }])));
         return Promise.resolve(ok(''));
       },
       helper: () => Promise.resolve(ok('')),

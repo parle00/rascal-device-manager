@@ -51,7 +51,33 @@ if [[ -f "$TXN_FILE" ]]; then
   fail "A network change is in progress or awaiting recovery ($TXN_FILE). Wait for it to finish (rascal-network-guard status) and retry."
 fi
 
+# --- AP network (1.1.4): one central file. An existing installation keeps its CURRENT network —
+# the update never moves the access point to another subnet. ap-network.conf is created from the
+# values in use (helper.conf AP_ADDRESS, else the managed dnsmasq range, else 192.168.1.1/24).
+# Moving to 192.168.50.1/24 is a separate, guarded step: scripts/migrate-ap-network.sh.
+AP_NETWORK_CONF=/etc/rascal-device-manager/ap-network.conf
+if [[ ! -f "$AP_NETWORK_CONF" ]]; then
+  cur=$(grep -E '^AP_ADDRESS=' /etc/rascal-device-manager/helper.conf 2>/dev/null | cut -d= -f2 | tr -d '"' || true)
+  if [[ ! "$cur" =~ ^[0-9]+(\.[0-9]+){3}/[0-9]+$ ]]; then
+    first=$(grep -E '^dhcp-range=' /etc/rascal-device-manager/dnsmasq-ap0.conf 2>/dev/null | head -n1 | cut -d= -f2- | tr ',' '\n' | grep -E '^[0-9]+(\.[0-9]+){3}$' | head -n1 || true)
+    if [[ -n "$first" ]]; then cur="${first%.*}.1/24"; else cur=192.168.1.1/24; fi
+  fi
+  base="${cur%/*}"; base="${base%.*}"
+  info "Recording the current AP network in $AP_NETWORK_CONF: $cur (unchanged)"
+  umask 022
+  cat > "$AP_NETWORK_CONF" <<NET
+# Local access point network — single source for the panel, the AP scripts, dnsmasq and the guard.
+# Change it only with scripts/migrate-ap-network.sh (it keeps local access during the switch).
+AP_ADDRESS=$cur
+AP_DHCP_START=$base.10
+AP_DHCP_END=$base.200
+NET
+  chown root:root "$AP_NETWORK_CONF"; chmod 0644 "$AP_NETWORK_CONF"
+fi
+AP_IP=$(grep -E '^AP_ADDRESS=' "$AP_NETWORK_CONF" | cut -d= -f2 | cut -d/ -f1)
+
 HOST=$(grep -E '^HOST=' "$ENV_FILE" 2>/dev/null | cut -d= -f2 || true)
+[[ "$HOST" == "ap" ]] && HOST="$AP_IP"
 PORT=$(grep -E '^PORT=' "$ENV_FILE" 2>/dev/null | cut -d= -f2 || true)
 HEALTH_URL="http://${HOST:-127.0.0.1}:${PORT:-80}/api/health"
 
@@ -149,6 +175,10 @@ for _ in $(seq 1 45); do
     systemctl enable --now rascal-network-guard.timer >/dev/null
     info "Update successful."
     info "Previous application: $PREV_DIR — component backup: $BACKUP"
+    if [[ "$AP_IP" != "192.168.50.1" ]]; then
+      info "The access point network is still $AP_IP. To move it to 192.168.50.1/24 (guarded, auto-revert):"
+      info "  sudo $APP_DIR/scripts/migrate-ap-network.sh plan   →   apply   →   confirm"
+    fi
     exit 0
   fi
   sleep 1

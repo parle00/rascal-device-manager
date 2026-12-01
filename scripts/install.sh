@@ -94,18 +94,23 @@ chown -R root:root "$APP_DIR"
 
 # --- configuration -----------------------------------------------------------------------
 install -d -m 0755 -o root -g root "$ETC_DIR"
+# Central AP network (1.1.4 default 192.168.50.1/24). An existing file is kept.
+if [[ ! -f "$ETC_DIR/ap-network.conf" ]]; then
+  install -m 0644 -o root -g root "$SRC_DIR/deploy/system/ap-network.conf.example" "$ETC_DIR/ap-network.conf"
+fi
 if [[ ! -f "$ETC_DIR/rascal.env" ]]; then
   info "Creating $ETC_DIR/rascal.env"
   cat > "$ETC_DIR/rascal.env" <<ENV
 # Rascal Device Manager — production configuration. See $APP_DIR/.env.example for all options.
 DEVICE_MODE=$MODE
 NODE_ENV=production
-HOST=192.168.1.1
+# "ap" = the access point address from /etc/rascal-device-manager/ap-network.conf
+HOST=ap
 PORT=80
 DATA_DIR=/var/lib/rascal-device-manager
 SERVE_CLIENT=true
 CLIENT_DIST_DIR=$APP_DIR/dist/client
-ALLOWED_CLIENT_CIDRS=192.168.1.0/24
+ALLOWED_CLIENT_CIDRS=ap
 COOKIE_SECURE=false
 LOG_LEVEL=info
 # Keep false until the network integration has been validated (deploy/network-integration.md).
@@ -162,7 +167,7 @@ cat <<DONE
 
 $(printf '\033[1;32m')Installation complete.$(printf '\033[0m')
 
-  Panel:              http://192.168.1.1  (connect to the device's Wi-Fi first)
+  Panel:              http://$(grep -E '^AP_ADDRESS=' "$ETC_DIR/ap-network.conf" | cut -d= -f2 | cut -d/ -f1)  (connect to the device's Wi-Fi first)
   Initial password:   sudo cat /var/lib/rascal-device-manager/initial-admin-password.txt
                       (also printed in: journalctl -u $SERVICE)
   Logs:               journalctl -u $SERVICE -f

@@ -235,7 +235,7 @@ describe('6./7. independent rollback with real step results; recovered later', (
 
     // The guard's next attempt succeeds (the fault only affected two restores) → "recovered later".
     const guard = ctx.container.providers.guard as MockNetworkGuard;
-    expect((await guard.rollbackNow()).ok).toBe(true);
+    expect((await guard.rollbackNow({ reason: 'manual' })).ok).toBe(true);
     expect(await ctx.container.services.wifi.markLaterRecoveries()).toBe(1);
     const after = (await li.agent.get(`/api/operations/${op.id}`).expect(200)).body.data;
     expect(after.result.recoveredLater.detail).toMatch(/network guard completed the rollback/);
@@ -377,6 +377,6 @@ describe('4./8. rascal-common.sh (bash, stubbed device commands)', () => {
   it('rascal-ap-ready.sh exits 1 without assigning the address when AP-ENABLED is not reached', () => {
     const ready = fs.readFileSync(path.join(ROOT, 'deploy/system/rascal-ap-ready.sh'), 'utf8');
     expect(code(ready)).not.toMatch(/type AP/);
-    expect(ready).toMatch(/if rascal_ap_wait_enabled[\s\S]*ip addr replace[\s\S]*exit 0\nfi[\s\S]*rascal_start_failed[\s\S]*exit 1\n$/);
+    expect(ready).toMatch(/if rascal_ap_wait_enabled[\s\S]*rascal_ap_assign_address[\s\S]*exit 0\nfi[\s\S]*rascal_start_failed[\s\S]*exit 1\n$/);
   });
 });

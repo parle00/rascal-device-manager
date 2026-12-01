@@ -15,7 +15,7 @@ import type {
   RadioCapabilitiesDto,
   RollbackStepDto,
 } from '@shared/types';
-import { bandFromFrequency, channelToFrequency, frequencyToChannel, isValidWpaPassphrase, signalLevelFromDbm, signalQualityFromDbm } from '@shared/network';
+import { bandFromFrequency, channelToFrequency, cidrOf, frequencyToChannel, isValidWpaPassphrase, signalLevelFromDbm, signalQualityFromDbm, subnetsOverlap } from '@shared/network';
 import { assessChannel, looksLikeSameRouter } from './channelPolicy';
 import type { AppConfig } from '../config/env';
 import type { SavedNetwork, SecretType } from '../models';
@@ -262,13 +262,14 @@ export class WifiService {
   // -------------------------------------------------------------------------
 
   async getStatus(): Promise<WifiStatusDto> {
-    const [link, txn] = await Promise.all([this.provider.getLink(), this.guard.pending().catch(() => null)]);
+    const [link, txn, lastFailure] = await Promise.all([this.provider.getLink(), this.guard.pending().catch(() => null), this.guard.lastFailure().catch(() => null)]);
     const holder = this.lock.holder(NETWORK_LOCK);
     const holderIsOp = !!holder && /^[0-9a-f-]{36}$/i.test(holder);
     const savedNet = link.ssid ? this.saved.findBySsid(link.ssid) : null;
     const active = this.operations.active('wifi.connect')[0] ?? this.operations.active('wifi.disconnect')[0];
     const channel = link.frequencyMhz ? frequencyToChannel(link.frequencyMhz) : null;
     return {
+      subnetConflict: link.state === 'connected' ? this.subnetConflict(link) : null,
       interface: this.provider.interfaceName,
       macAddress: link.macAddress,
       state: active?.type === 'wifi.connect' && link.state !== 'connected' ? 'connecting' : link.state,
@@ -295,6 +296,7 @@ export class WifiService {
         kind: txn?.kind ?? null,
         deadlineAt: txn ? new Date(this.clock.wallNow() + txn.remainingSeconds * 1000).toISOString() : null,
         remainingSeconds: txn?.remainingSeconds ?? null,
+        lastFailure,
       },
       networkLock: { held: !!holder, operationId: holderIsOp ? holder : null, kind: holder ? (holderIsOp ? 'operation' : 'recovery') : null },
     };
@@ -619,6 +621,14 @@ export class WifiService {
         await this.failAndRollback(opId, plan, 'connection_failed', `Connection could not be verified: ${linkIssues.join('; ')}`, ctx, actor);
         return;
       }
+      // The uplink must not use the access point's own subnet: two routes to the same network
+      // would break local access (http://<AP address>) and the uplink at the same time.
+      const conflict = this.subnetConflict(outcome.link);
+      if (conflict) {
+        this.logger.warn('connect: uplink subnet overlaps the AP network', { ssid: plan.ssid, ip: outcome.link.ipAddress, prefix: outcome.link.prefixLength, ap: this.apCidr() });
+        await this.failAndRollback(opId, plan, 'subnet_conflict', `${conflict} The connection was undone so the panel stays reachable. Change the router's LAN subnet, or move the device's access point network (ap-network.conf) to a different subnet.`, ctx, actor);
+        return;
+      }
       // The upstream router's country IE may change the regulatory domain right after association
       // (observed: Kablonet announced CN → channel 100 disabled). Re-check the AP's permission.
       if (target && (target.band === '5GHz' || target.band === '2.4GHz')) {
@@ -710,6 +720,18 @@ export class WifiService {
     } finally {
       clearTimeout(totalTimer);
     }
+  }
+
+  private apCidr(): string {
+    return cidrOf(this.config.network.apAddress, this.config.network.apPrefixLength);
+  }
+
+  /** Explanation when the station's IPv4 network overlaps the AP network, else null. */
+  subnetConflict(link: Pick<WifiLinkInfo, 'ipAddress' | 'prefixLength' | 'ssid'>): string | null {
+    if (!link.ipAddress || !link.prefixLength) return null;
+    const ap = { ip: this.config.network.apAddress, prefixLength: this.config.network.apPrefixLength };
+    if (!subnetsOverlap({ ip: link.ipAddress, prefixLength: link.prefixLength }, ap)) return null;
+    return `The Wi-Fi network${link.ssid ? ` "${link.ssid}"` : ''} assigned ${link.ipAddress}/${link.prefixLength}, which overlaps the device's access point network ${this.apCidr()}.`;
   }
 
   /**
@@ -1034,6 +1056,13 @@ export class WifiService {
     } finally {
       this.lock.release(NETWORK_LOCK, owner);
     }
+  }
+
+  /** Acknowledge a terminal rollback failure (hides it; the record stays on the device). */
+  async acknowledgeGuardFailure(id: string, actor: ActorContext): Promise<void> {
+    if (!/^[0-9a-f-]{36}$/i.test(id)) throw Errors.validation('Invalid id');
+    await this.guard.acknowledgeFailure(id);
+    this.audit.record('network.recovery.failure_acknowledged', actor, null, { id });
   }
 
   async disconnect(actor: ActorContext): Promise<OperationStartedDto> {

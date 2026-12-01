@@ -69,7 +69,7 @@ export const onAuthError = (handler: (code: ErrorCode) => void) => {
 
 /**
  * Every request has a timeout. Without one, a phone that switched to mobile data kept requests to
- * 192.168.1.1 hanging until the OS gave up (minutes); TanStack Query never started a new fetch
+ * 192.168.50.1 hanging until the OS gave up (minutes); TanStack Query never started a new fetch
  * meanwhile and the UI froze on the last known state ("Another network operation is in progress").
  */
 export const REQUEST_TIMEOUT_MS = { read: 8000, write: 20_000 };

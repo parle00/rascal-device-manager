@@ -2,8 +2,9 @@
 # =============================================================================
 # rascal-ap-ready.sh — ExecStartPost of rascal-ap.service (REFERENCE IMPLEMENTATION)
 #
-# Waits until hostapd reports state=ENABLED (AP-ENABLED), then assigns the AP address
-# (192.168.1.1/24) to ap0 so rascal-dhcp.service can start.
+# Waits until hostapd reports state=ENABLED (AP-ENABLED), then assigns the AP address to ap0 so
+# rascal-dhcp.service can start. The address comes from /etc/rascal-device-manager/ap-network.conf
+# (1.1.4: single source shared with the panel and dnsmasq; default 192.168.50.1/24).
 #
 # 1.1.3 (findings on the Raspberry Pi 4):
 #   * ONLY state=ENABLED counts. The 1.1.2 fallback "iw says type AP" is gone: hostapd sat in
@@ -40,8 +41,8 @@ rascal_is_dfs_channel "$ch" "$hw" && dfs=1
 
 if rascal_ap_wait_enabled "$ch" "$budget" 1; then
   rascal_dfs_debug_end
-  ip link set "$AP_IF" up
-  ip addr replace "$AP_ADDRESS" dev "$AP_IF"
+  rascal_ap_assign_address || true
+  if rascal_uplink_conflict; then rascal_log "WARNING: $UPLINK_CONFLICT — local access and the uplink may not both work; change one of the networks"; fi
   if ! ip -4 -o addr show dev "$AP_IF" | grep -qw "inet $AP_ADDRESS"; then
     AS_RESULT=failed; AS_FAIL=address_failed; rascal_ap_start_status
     rascal_log "hostapd is ENABLED but $AP_ADDRESS could not be assigned to $AP_IF"

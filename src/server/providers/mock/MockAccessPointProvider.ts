@@ -5,7 +5,7 @@ import type { ApConfig } from '../../models';
 import { randomToken } from '../../utils/crypto';
 import { nowIso } from '../../utils/time';
 import { ApStartFailure, apStartFailureText, type ApBackup, type ApRuntimeStatus, type IAccessPointProvider, type SetChannelOptions } from '../interfaces';
-import { MOCK_CLIENTS, type MockEnvironment } from './MockEnvironment';
+import { MOCK_CLIENTS, apAddressing, type MockEnvironment } from './MockEnvironment';
 
 /** Simulates hostapd (ap0) + rascal-ap-setup/ready scripts + dnsmasq. Never touches the host. */
 export class MockAccessPointProvider implements IAccessPointProvider {
@@ -179,7 +179,14 @@ export class MockAccessPointProvider implements IAccessPointProvider {
   async restore(backup: ApBackup): Promise<void> {
     const saved = this.env.loadSetting<ApConfig>(`mock.ap.backup.${backup.id}`);
     if (!saved) throw new Error(`Backup ${backup.id} not found`);
-    this.env.ap.config = saved;
+    // A backup from before an AP network migration must never bring the old subnet back: its
+    // addressing is ignored (rascal_rollback / ap-restore do the same with dnsmasq backups).
+    if (!this.env.addressingIsCurrent(saved)) {
+      this.env.log('rascal-helper', 'warn', `ap-restore ${backup.id}: backup uses ${saved.ipAddress}, outside the current AP network ${this.env.apCidr}; addressing kept`);
+      this.env.ap.config = { ...saved, ...apAddressing(this.env.ap.config) };
+    } else {
+      this.env.ap.config = saved;
+    }
     this.env.persistApConfig();
     await this.env.restartAp('Restoring previous configuration', this.interfaceName);
     this.env.log('hostapd', 'warn', `${this.interfaceName}: configuration rolled back to backup ${backup.id}`);

@@ -43,10 +43,17 @@ status_report() {
   fi
   [[ -f "$GUARD_STATE_FILE" ]] && echo "guard=$(rascal_get_kv "$GUARD_STATE_FILE" STATE) detail=\"$(rascal_get_kv "$GUARD_STATE_FILE" DETAIL)\""
   if rascal_txn_read; then
-    echo "transaction=$TXN_KIND id=$TXN_ID remaining=${TXN_REMAINING}s previous_boot=$TXN_FROM_PREVIOUS_BOOT attempts=$TXN_ATTEMPTS"
+    echo "transaction=$TXN_KIND id=$TXN_ID remaining=${TXN_REMAINING}s previous_boot=$TXN_FROM_PREVIOUS_BOOT attempts=$TXN_ATTEMPTS/$ROLLBACK_MAX_ATTEMPTS${TXN_LAST_DETAIL:+ last=\"$TXN_LAST_DETAIL\"}"
   else
     echo "transaction=none"
   fi
+  if rascal_trusted_file "$TXN_FAILED_FILE"; then
+    echo "last_failed=$(rascal_get_kv "$TXN_FAILED_FILE" KIND) id=$(rascal_get_kv "$TXN_FAILED_FILE" ID) attempts=$(rascal_get_kv "$TXN_FAILED_FILE" ATTEMPTS) at=$(rascal_get_kv "$TXN_FAILED_FILE" FAILED_AT) acked=$(rascal_get_kv "$TXN_FAILED_FILE" ACKED) reason=\"$(rascal_get_kv "$TXN_FAILED_FILE" REASON)\""
+  fi
+  echo "ap_network=$AP_ADDRESS dhcp=$AP_DHCP_START-$AP_DHCP_END source=$AP_NETWORK_SOURCE${AP_NET_TRANSITION_FILE:+$( [[ -f "$AP_NET_TRANSITION_FILE" ]] && echo " migration-pending(old $(rascal_get_kv "$AP_NET_TRANSITION_FILE" OLD_ADDRESS))")}"
+  rascal_uplink_conflict && echo "uplink_conflict=\"$UPLINK_CONFLICT\""
+  rascal_wifi_manager
+  echo "wifi_manager=$WIFI_MGR unit=${WIFI_MGR_UNIT:--} configured=$WIFI_SERVICE($(rascal_unit_loaded "$WIFI_SERVICE" && echo installed || echo not-installed)) wpa_ctrl=$WIFI_CTRL_OK uses_wpa_conf=$WIFI_CONF_USED"
   if rascal_override_read; then echo "override=channel $OV_CHANNEL ($OV_HW_MODE)"; else echo "override=none"; fi
 }
 
@@ -120,10 +127,15 @@ case "$mode" in
       if rascal_txn_expired; then
         if (( TXN_FROM_PREVIOUS_BOOT )); then reason="transaction from an earlier boot (interrupted by reboot / power loss)"
         else reason="deadline passed (panel did not finish the transaction)"; fi
-        rascal_rollback "$reason" || exit 1
+        rc=0; rascal_rollback "$reason" || rc=$?
+        # 0 = verified, 1 = not verified (retried later, at most ROLLBACK_MAX_ATTEMPTS),
+        # 2 = retry not due yet, 3 = gave up (terminal, record kept). In every case the local
+        # access supervision below still runs (rate-limited; it never restarts a healthy AP).
+        : "rollback result $rc (logged by rascal_rollback)"
+      else
+        # An open, unexpired transaction belongs to the panel: AP restarts are expected.
+        exit 0
       fi
-      # An open, unexpired transaction belongs to the panel: AP restarts are expected.
-      exit 0
     fi
     supervise || true
     # Independent of the panel: nudge chrony when the clock is unsynced and wlan0 has a default route.
@@ -139,7 +151,14 @@ case "$mode" in
       rascal_rollback_publish failed "network lock busy for 120 s: $LOCK_HOLDER — the guard timer retries"
       rascal_die "could not acquire the network lock ($LOCK_HOLDER)"
     fi
-    rascal_rollback "$reason" ;;
+    rc=0; rascal_rollback "$reason" || rc=$?
+    case "$rc" in
+      0) ;;
+      2) RB_STEPS=(); RB_START="$(rascal_uptime)"; rascal_txn_read || true
+         rascal_rollback_publish failed "previous attempt less than ${ROLLBACK_RETRY_INTERVAL}s ago; the guard retries automatically"
+         exit 1 ;;
+      *) exit 1 ;;
+    esac ;;
   status)
     status_report ;;
   *) rascal_die "usage: $0 check|rollback|status" ;;

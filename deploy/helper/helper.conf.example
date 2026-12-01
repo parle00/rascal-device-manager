@@ -22,7 +22,7 @@ WPA_CONF=/etc/rascal-device-manager/wpa-wlan0.conf
 WPA_CTRL=/run/wpa_supplicant
 
 # AP address assigned to ap0 by rascal-ap-ready.sh after hostapd starts.
-AP_ADDRESS=192.168.1.1/24
+# AP_ADDRESS moved to /etc/rascal-device-manager/ap-network.conf (1.1.4, single source).
 AP_READY_SCRIPT=/usr/local/bin/rascal-ap-ready.sh
 
 # Standalone AP channel when no external Wi-Fi is associated (and nothing was chosen in the panel).
@@ -67,3 +67,12 @@ DFS_DEBUG=true
 HELPER_LOCK_WAIT=60
 # Upper bound of one independent rollback (guard, own systemd unit).
 ROLLBACK_MAX_SECONDS=300
+
+# --- 1.1.4 ---
+# A rollback that cannot be verified is retried at most ROLLBACK_MAX_ATTEMPTS times (at least
+# ROLLBACK_RETRY_INTERVAL s apart); then the transaction is closed as FAILED and the record kept in
+# /var/lib/rascal-helper/transaction.failed. Local-access supervision continues.
+ROLLBACK_MAX_ATTEMPTS=3
+ROLLBACK_RETRY_INTERVAL=120
+# WIFI_SERVICE is only restarted when that unit is installed and active; otherwise the real manager
+# of wlan0 is detected (wpa_supplicant@wlan0, NetworkManager — never restarted — or none).

@@ -1,0 +1,8 @@
+# /etc/rascal-device-manager/ap-network.conf  (root:root 0644)
+# Local access point network — the single source for the panel (HOST=ap, ALLOWED_CLIENT_CIDRS=ap),
+# rascal-ap-ready.sh (address on ap0), the network guard and dnsmasq (DHCP range).
+# Change it only with scripts/migrate-ap-network.sh: it updates dnsmasq and rascal.env together,
+# keeps the old address during the switch and reverts automatically unless confirmed.
+AP_ADDRESS=192.168.50.1/24
+AP_DHCP_START=192.168.50.10
+AP_DHCP_END=192.168.50.200

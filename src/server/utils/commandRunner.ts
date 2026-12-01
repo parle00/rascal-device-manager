@@ -97,6 +97,7 @@ export const HELPER_SUBCOMMANDS = [
   'txn-status',
   'txn-rollback',
   'txn-rollback-request',
+  'txn-failure-ack',
   'time-sync',
   'dfs-quarantine-clear',
   'diag-collect',

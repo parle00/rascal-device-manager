@@ -183,12 +183,7 @@ case "$cmd" in
   ap-status)          hostapd_cli -i "$AP_IF" status ;;
   txn-status)
     rascal_txn_publish  # (re)creates the world-readable status file used by the panel
-    if rascal_txn_read; then
-      printf 'KIND=%s\nID=%s\nBOOT_ID=%s\nDEADLINE_MONO=%s\nREMAINING=%s\nFROM_PREVIOUS_BOOT=%s\nWIFI_BACKUP=%s\nAP_BACKUP=%s\nPREV_CHANNEL=%s\nPREV_HW_MODE=%s\nATTEMPTS=%s\n' \
-        "$TXN_KIND" "$TXN_ID" "$TXN_BOOT_ID" "$TXN_DEADLINE" "$TXN_REMAINING" "$TXN_FROM_PREVIOUS_BOOT" "${TXN_WIFI_BACKUP:--}" "${TXN_AP_BACKUP:--}" "${TXN_PREV_CHANNEL:--}" "${TXN_PREV_HW_MODE:--}" "$TXN_ATTEMPTS"
-    else
-      echo none
-    fi
+    cat "$TXN_STATUS_FILE"
     ;;
 
   # ---------------------------------------------------------------- station (wlan0)
@@ -262,7 +257,11 @@ case "$cmd" in
     is_backup_id "${1:-}" || die "invalid backup id"
     [[ -f "$BACKUP_DIR/$1.hostapd.conf" ]] || die "backup not found"
     cp -p "$BACKUP_DIR/$1.hostapd.conf" "$HOSTAPD_CONF"
-    [[ -f "$BACKUP_DIR/$1.dnsmasq.conf" ]] && cp -p "$BACKUP_DIR/$1.dnsmasq.conf" "$DNSMASQ_CONF"
+    # Never restore DHCP settings of another subnet (backups from before an AP network migration).
+    if [[ -f "$BACKUP_DIR/$1.dnsmasq.conf" ]]; then
+      if rascal_dnsmasq_matches_ap_network "$BACKUP_DIR/$1.dnsmasq.conf"; then cp -p "$BACKUP_DIR/$1.dnsmasq.conf" "$DNSMASQ_CONF"
+      else rascal_log "ap-restore $1: DHCP backup belongs to another subnet than $AP_ADDRESS; current DHCP configuration kept"; fi
+    fi
     systemctl restart "$DHCP_SERVICE" || true
     restart_ap_and_verify
     ;;
@@ -354,6 +353,16 @@ case "$cmd" in
     [[ -x "$GUARD" ]] || die "$GUARD not installed"
     exec "$GUARD" rollback manual
     ;;
+  txn-failure-ack)
+    # The panel acknowledged the last terminal rollback failure: hide it from the status (the
+    # record itself is kept for diagnostics).
+    [[ "${1:-}" =~ ^[0-9a-f-]{36}$ ]] || die "invalid id"
+    if rascal_trusted_file "$TXN_FAILED_FILE" && [[ "$(rascal_get_kv "$TXN_FAILED_FILE" ID)" == "$1" ]]; then
+      rascal_set_kv "$TXN_FAILED_FILE" ACKED 1
+      rascal_log "terminal rollback failure $1 acknowledged in the panel"
+    fi
+    rascal_txn_publish
+    ;;
   txn-rollback-request)
     # Independent rollback: a transient systemd unit runs the guard's rollback. It survives the
     # panel (crash, restart, request timeout) and reports progress in rollback.status. Restoring
@@ -397,6 +406,9 @@ case "$cmd" in
   # ---------------------------------------------------------------- services & power
   service-restart)
     [[ "${1:-}" == "$AP_SERVICE" || "${1:-}" == "$DHCP_SERVICE" || "${1:-}" == "$WIFI_SERVICE" ]] || die "unit not allowed"
+    # Never try to restart a unit that is not installed on this system (e.g. netplan-wpa-wlan0 on
+    # a system where NetworkManager manages wlan0).
+    rascal_unit_loaded "$1" || die "unit $1 is not installed on this system"
     timeout 120 systemctl restart "$1" 8>&-
     ;;
   time-sync)       rascal_need_changes; rascal_time_sync "panel" 8>&- ;;

@@ -70,6 +70,38 @@ export function ipInCidr(ip: string, cidr: string): boolean {
   return sameSubnet(ip, base, prefixToMask(prefix));
 }
 
+/**
+ * The device's own access point network — the ONE place its defaults are defined in code.
+ * On a device the effective values come from /etc/rascal-device-manager/ap-network.conf (read by
+ * the panel and by the root scripts); these are the defaults for new installations (1.1.4).
+ */
+export const DEFAULT_AP_NETWORK = {
+  address: '192.168.50.1',
+  prefixLength: 24,
+  dhcpStart: '192.168.50.10',
+  dhcpEnd: '192.168.50.200',
+} as const;
+
+/** The pre-1.1.4 network. Only used to recognise and migrate old configuration — never applied. */
+export const LEGACY_AP_NETWORK = {
+  address: '192.168.1.1',
+  prefixLength: 24,
+  dhcpStart: '192.168.1.10',
+  dhcpEnd: '192.168.1.200',
+} as const;
+
+/** "192.168.50.1", 24 → "192.168.50.0/24" */
+export function cidrOf(ip: string, prefixLength: number): string {
+  return `${networkAddress(ip, prefixToMask(prefixLength))}/${prefixLength}`;
+}
+
+/** Do two networks (address + prefix) share any address? */
+export function subnetsOverlap(a: { ip: string; prefixLength: number }, b: { ip: string; prefixLength: number }): boolean {
+  const p = Math.min(a.prefixLength, b.prefixLength);
+  const mask = prefixToMask(p);
+  return networkAddress(a.ip, mask) === networkAddress(b.ip, mask);
+}
+
 export function frequencyToChannel(freqMhz: number): number {
   if (freqMhz === 2484) return 14;
   if (freqMhz >= 2412 && freqMhz <= 2472) return (freqMhz - 2407) / 5;

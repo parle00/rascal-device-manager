@@ -1,7 +1,51 @@
+import fs from 'node:fs';
 import path from 'node:path';
 import { z } from 'zod';
 import type { DeviceMode } from '@shared/types';
-import { ipInCidr } from '@shared/network';
+import { DEFAULT_AP_NETWORK, cidrOf, ipInCidr, isValidIPv4 } from '@shared/network';
+
+/** Central AP network file on the device (shared with the root scripts). */
+export const DEFAULT_AP_NETWORK_FILE = '/etc/rascal-device-manager/ap-network.conf';
+
+export interface ApNetwork {
+  address: string;
+  prefixLength: number;
+  dhcpStart: string;
+  dhcpEnd: string;
+  /** Where the values came from. */
+  source: 'file' | 'env' | 'default';
+}
+
+/**
+ * Effective AP network: /etc/rascal-device-manager/ap-network.conf (Linux mode; the single source
+ * shared with rascal-ap-ready.sh, dnsmasq and the guard) → AP_ADDRESS/AP_DHCP_* environment →
+ * DEFAULT_AP_NETWORK. Never derived from backups or rollback records.
+ */
+export function resolveApNetwork(e: { AP_ADDRESS?: string; AP_DHCP_START?: string; AP_DHCP_END?: string }, file: string | null): ApNetwork {
+  const fromFile: Record<string, string> = {};
+  if (file) {
+    for (const line of file.split('\n')) {
+      const m = line.match(/^\s*(AP_ADDRESS|AP_DHCP_START|AP_DHCP_END)\s*=\s*"?([0-9./]+)"?\s*$/);
+      if (m) fromFile[m[1]!] = m[2]!;
+    }
+  }
+  const addr = fromFile.AP_ADDRESS ?? e.AP_ADDRESS;
+  const source: ApNetwork['source'] = fromFile.AP_ADDRESS ? 'file' : e.AP_ADDRESS ? 'env' : 'default';
+  const [ip, prefix] = addr ? addr.split('/') : [DEFAULT_AP_NETWORK.address, String(DEFAULT_AP_NETWORK.prefixLength)];
+  const prefixLength = Number(prefix);
+  if (!ip || !isValidIPv4(ip) || !Number.isInteger(prefixLength) || prefixLength < 8 || prefixLength > 30) {
+    throw new ConfigError(`Invalid AP_ADDRESS ${addr} (${source})`);
+  }
+  const cidr = cidrOf(ip, prefixLength);
+  // DHCP range: explicit values, else .10–.200 of the AP subnet when it is a /24, else the defaults.
+  const base = ip.split('.').slice(0, 3).join('.');
+  const dhcpStart = fromFile.AP_DHCP_START ?? e.AP_DHCP_START ?? (prefixLength === 24 ? `${base}.10` : DEFAULT_AP_NETWORK.dhcpStart);
+  const dhcpEnd = fromFile.AP_DHCP_END ?? e.AP_DHCP_END ?? (prefixLength === 24 ? `${base}.200` : DEFAULT_AP_NETWORK.dhcpEnd);
+  for (const [k, v] of [['AP_DHCP_START', dhcpStart], ['AP_DHCP_END', dhcpEnd]] as const) {
+    if (!isValidIPv4(v) || !ipInCidr(v, cidr)) throw new ConfigError(`${k} ${v} is not inside the AP network ${cidr}`);
+  }
+  return { address: ip, prefixLength, dhcpStart, dhcpEnd, source };
+}
 
 const bool = (fallback: boolean) =>
   z
@@ -63,11 +107,15 @@ const EnvSchema = z.object({
     .regex(/^[a-zA-Z0-9@_.-]+\.service$/, 'Must be a systemd service name')
     .optional()
     .default('netplan-wpa-wlan0.service'),
+  /** Overrides only when ap-network.conf does not exist (development / mock). Default 192.168.50.1/24. */
   AP_ADDRESS: z
     .string()
-    .regex(/^\d{1,3}(\.\d{1,3}){3}\/\d{1,2}$/, 'Must be an address with prefix, e.g. 192.168.1.1/24')
-    .optional()
-    .default('192.168.1.1/24'),
+    .regex(/^\d{1,3}(\.\d{1,3}){3}\/\d{1,2}$/, 'Must be an address with prefix, e.g. 192.168.50.1/24')
+    .optional(),
+  AP_DHCP_START: z.string().regex(/^\d{1,3}(\.\d{1,3}){3}$/).optional(),
+  AP_DHCP_END: z.string().regex(/^\d{1,3}(\.\d{1,3}){3}$/).optional(),
+  /** Central AP network file (Linux mode). */
+  AP_NETWORK_FILE: z.string().optional().default(DEFAULT_AP_NETWORK_FILE),
   /** Deprecated (1.1.0): a single budget for everything. Ignored in favour of the stage budgets. */
   WIFI_CONNECT_TIMEOUT_SECONDS: z.coerce.number().int().optional(),
   // Independent per-stage budgets (seconds) — see docs/ARCHITECTURE.md "Time budgets".
@@ -151,6 +199,12 @@ export interface AppConfig {
     wifiService: string;
     apAddress: string;
     apPrefixLength: number;
+    /** "192.168.50.0/24" */
+    apCidr: string;
+    apDhcpStart: string;
+    apDhcpEnd: string;
+    apNetworkSource: 'file' | 'env' | 'default';
+    apNetworkFile: string;
     budgets: ConnectBudgets;
     /** Set when the deprecated WIFI_CONNECT_TIMEOUT_SECONDS is present (warned at startup). */
     legacyConnectTimeoutSeconds: number | null;
@@ -246,7 +300,21 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, overrides: Part
   }
   const e = parsed.data;
 
-  for (const cidr of e.ALLOWED_CLIENT_CIDRS) {
+  let apFile: string | null = null;
+  if (e.DEVICE_MODE === 'linux') {
+    try {
+      apFile = fs.readFileSync(e.AP_NETWORK_FILE, 'utf8');
+    } catch {
+      apFile = null; // not migrated yet / development: environment or defaults
+    }
+  }
+  const ap = resolveApNetwork(e, apFile);
+  const apCidr = cidrOf(ap.address, ap.prefixLength);
+  // "ap" = the AP address / AP subnet, so rascal.env never repeats the address.
+  const host = e.HOST === 'ap' ? ap.address : e.HOST;
+  const allowedClientCidrs = e.ALLOWED_CLIENT_CIDRS.map((c) => (c === 'ap' ? apCidr : c));
+
+  for (const cidr of allowedClientCidrs) {
     const [base] = cidr.split('/');
     if (!base || !ipInCidr(base, cidr)) throw new ConfigError(`Invalid ALLOWED_CLIENT_CIDRS entry: ${cidr}`);
   }
@@ -258,7 +326,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, overrides: Part
     env: e.NODE_ENV,
     isProduction: e.NODE_ENV === 'production',
     deviceMode: e.DEVICE_MODE,
-    host: e.HOST,
+    host,
     port: e.PORT,
     dataDir,
     databaseFile,
@@ -272,7 +340,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, overrides: Part
       cookieSecure: e.COOKIE_SECURE,
       cookieName: e.COOKIE_SECURE ? '__Host-rdm_sid' : 'rdm_sid',
       trustProxy: e.TRUST_PROXY,
-      allowedClientCidrs: e.ALLOWED_CLIENT_CIDRS,
+      allowedClientCidrs,
       adminUsername: e.ADMIN_USERNAME,
       adminInitialPassword: e.ADMIN_INITIAL_PASSWORD,
       login: {
@@ -288,8 +356,13 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, overrides: Part
       apService: e.AP_SERVICE,
       dhcpService: e.DHCP_SERVICE,
       wifiService: e.WIFI_SERVICE,
-      apAddress: e.AP_ADDRESS.split('/')[0]!,
-      apPrefixLength: Number(e.AP_ADDRESS.split('/')[1]),
+      apAddress: ap.address,
+      apPrefixLength: ap.prefixLength,
+      apCidr,
+      apDhcpStart: ap.dhcpStart,
+      apDhcpEnd: ap.dhcpEnd,
+      apNetworkSource: ap.source,
+      apNetworkFile: e.AP_NETWORK_FILE,
       budgets: {
         apSwitchMs: e.WIFI_AP_SWITCH_TIMEOUT_SECONDS * 1000,
         associationMs: e.WIFI_ASSOCIATION_TIMEOUT_SECONDS * 1000,
